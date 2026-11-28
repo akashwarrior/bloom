@@ -4,6 +4,9 @@ const storageEndpoint = process.env.S3_ENDPOINT;
 const storageUrl = storageEndpoint ? new URL(storageEndpoint) : null;
 
 const nextConfig: NextConfig = {
+  experimental: {
+    agentUpgrade: "latest",
+  },
   serverExternalPackages: ["@sparticuz/chromium", "@vercel/sandbox"],
   outputFileTracingIncludes: {
     "/api/projects/**": ["./ai/design/library/images/**/*"],
