@@ -19,9 +19,33 @@ model User {
   accounts      Account[]
   projects      Project[]
   billing       BillingAccount?
+  preferences   UserPreferences?
 
   @@unique([email])
   @@map("user")
+}
+
+enum HomeTheme {
+  Meadow
+  Coast
+  Rail
+  Sky
+  Dock
+}
+
+model UserPreferences {
+  userId                 String    @id
+  homeTheme              HomeTheme @default(Meadow)
+  homeRecents            Boolean   @default(true)
+  homeMotion             Boolean   @default(true)
+  completionSound        Boolean   @default(true)
+  completionNotification Boolean   @default(false)
+  productEmails          Boolean   @default(true)
+  reduceMotion           Boolean   @default(false)
+  earlyAccess            Boolean   @default(false)
+  updatedAt              DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model Session {
@@ -96,12 +120,13 @@ enum RevisionAuthorType {
 }
 
 model Project {
-  id                String   @id @default(cuid())
+  id                String    @id @default(cuid())
   userId            String
   title             String
+  starredAt         DateTime?
   currentRevisionId String?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   user              User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
   currentRevision   ProjectRevision?          @relation("ProjectHead", fields: [id, currentRevisionId], references: [projectId, id], onDelete: NoAction, onUpdate: NoAction)
@@ -113,7 +138,10 @@ model Project {
   fileBlobs         ProjectFileBlob[]
   revisions         ProjectRevision[]         @relation("ProjectRevisions")
 
-  @@index([userId, updatedAt])
+  @@index([userId, updatedAt, id])
+  @@index([userId, createdAt, id])
+  @@index([userId, title, id])
+  @@index([userId, starredAt, updatedAt, id])
 }
 
 model ProjectWorkspaceLease {
@@ -200,6 +228,7 @@ model ChatRun {
 
   @@unique([projectId, requestId])
   @@index([projectId, createdAt, id])
+  @@index([projectId, status, leaseExpiresAt])
   @@index([targetMessageId])
   @@index([responseMessageId])
 }
@@ -249,7 +278,7 @@ model ProjectRevision {
   messages       ChatMessage[]
 
   @@unique([projectId, id])
-  @@index([projectId, createdAt])
+  @@index([projectId, createdAt, id])
   @@index([parentRevisionId])
 }
 
@@ -307,5 +336,5 @@ model CreditTransaction {
   account BillingAccount @relation(fields: [userId], references: [userId], onDelete: Cascade)
   chatRun ChatRun?       @relation(fields: [chatRunId], references: [id], onDelete: SetNull)
 
-  @@index([userId, createdAt])
+  @@index([userId, kind, createdAt])
 }

@@ -1,16 +1,21 @@
 import { PrismaClient } from "@/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 
-const globalForPrisma = global as unknown as {
+const globalForPrisma = globalThis as typeof globalThis & {
   prisma?: PrismaClient;
 };
 
-const adapter = new PrismaPg({
-  connectionString: process.env.DATABASE_URL,
-});
-
+const existing = globalForPrisma.prisma;
 const prisma =
-  globalForPrisma.prisma ?? new PrismaClient({ adapter });
+  existing instanceof PrismaClient
+    ? existing
+    : new PrismaClient({
+        adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }),
+      });
+
+if (existing && existing !== prisma) {
+  void existing.$disconnect().catch(() => {});
+}
 
 if (process.env.NODE_ENV !== "production") {
   globalForPrisma.prisma = prisma;
