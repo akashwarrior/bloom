@@ -36,12 +36,13 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+!.env.example
 
-# benchmark worker copies and transient output
-/benchmark/.runs/
-/benchmark-results/**/logs/
-/benchmark-results/**/source.tar.gz
-/benchmark-results/summary-*.json
+# benchmark results
+/benchmark-results/
+/benchmark
+/examples/
+/.agents/
 
 # vercel
 .vercel
