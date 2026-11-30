@@ -6,16 +6,25 @@ import type { z } from "zod";
 import { auth } from "@/lib/auth";
 
 export class HttpError extends Error {
+  readonly status: number;
+  readonly details?: Record<string, unknown>;
+
   constructor(
-    readonly status: number,
+    status: number,
     message: string,
-    readonly details?: Record<string, unknown>,
+    details?: Record<string, unknown>,
   ) {
     super(message);
+    this.status = status;
+    this.details = details;
   }
 }
 
-export function errorResponse(status: number, message: string, details?: Record<string, unknown>) {
+export function errorResponse(
+  status: number,
+  message: string,
+  details?: Record<string, unknown>,
+) {
   return Response.json({ error: message, ...details }, { status });
 }
 
@@ -40,7 +49,9 @@ export function parseSearchParams<Schema extends z.ZodType>(
   schema: Schema,
   message = "Invalid request",
 ): z.output<Schema> {
-  const parsed = schema.safeParse(Object.fromEntries(request.nextUrl.searchParams));
+  const parsed = schema.safeParse(
+    Object.fromEntries(request.nextUrl.searchParams),
+  );
   if (!parsed.success) throw new HttpError(400, message);
   return parsed.data;
 }
@@ -53,8 +64,12 @@ export function route<Context>(
     try {
       return await handler(request, context);
     } catch (error) {
-      if (error instanceof HttpError) return errorResponse(error.status, error.message, error.details);
-      console.error(`${request.method} ${request.nextUrl.pathname} failed`, error);
+      if (error instanceof HttpError)
+        return errorResponse(error.status, error.message, error.details);
+      console.error(
+        `${request.method} ${request.nextUrl.pathname} failed`,
+        error,
+      );
       return errorResponse(500, "Something went wrong. Try again.");
     }
   };
