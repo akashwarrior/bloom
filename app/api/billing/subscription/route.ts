@@ -14,4 +14,6 @@ export const POST = route(async (request) => {
 });
 
 /** Cancels at the end of the current period. */
-export const DELETE = route(async (request) => Response.json(await cancelSubscription(await requireUserId(request))));
+export const DELETE = route(async (request) =>
+  Response.json(await cancelSubscription(await requireUserId(request))),
+);
