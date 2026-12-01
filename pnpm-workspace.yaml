@@ -8,9 +8,6 @@ allowBuilds:
   sharp: false
   unrs-resolver: false
   workerd: false
-ignoredBuiltDependencies:
-  - sharp
-  - unrs-resolver
 minimumReleaseAgeExclude:
   - '@next/env@16.3.0'
   - '@next/eslint-plugin-next@16.3.0'
@@ -25,5 +22,8 @@ minimumReleaseAgeExclude:
   - eslint-config-next@16.3.0
   - next@16.3.0
 overrides:
-  '@types/react': 19.2.18
-  '@types/react-dom': 19.2.4
+  '@types/react': 19.3.3
+  '@types/react-dom': 19.3.0
+permissions:
+  ai:
+    skills: true
