@@ -204,11 +204,8 @@ export async function searchProjectFiles(
     assertSafeRegex(input.query);
     new RegExp(input.query, input.caseSensitive ? "" : "i");
   }
-  const files = await runtime.snapshot(projectId, signal, "metadata", {
-    globs: input.globs?.map(normalizeGlob),
-  });
-  const paths = files.map(({ path }) => path).filter(isModelVisiblePath);
-  return runtime.search(projectId, paths, input, signal);
+  const globs = input.globs?.map(normalizeGlob);
+  return runtime.search(projectId, { ...input, globs }, signal);
 }
 
 function changedDigests(
@@ -460,7 +457,7 @@ export async function getProjectRuntimeState(
   signal?: AbortSignal,
 ): Promise<RuntimeState> {
   if (usesVercelSandbox) return vercelSandboxRuntime.getState(projectId, signal, false);
-  const owner = workspaceOwner();
+  const owner = workspaceOwner(projectId);
   const prepared = local.bloomPreparedWorkspace;
   if (prepared?.projectId !== projectId || (owner && owner.projectId !== projectId)) {
     return {
@@ -470,7 +467,7 @@ export async function getProjectRuntimeState(
   }
   const state = await runtime.getState(projectId, signal, false);
   if (local.bloomPreparedWorkspace !== prepared ||
-      (workspaceOwner() && workspaceOwner()?.projectId !== projectId)) {
+      (workspaceOwner(projectId) && workspaceOwner(projectId)?.projectId !== projectId)) {
     return { ...state, status: "busy", previewUrl: null, logs: [], diagnostics: [] };
   }
   return { ...state, revisionId: prepared.revisionId };

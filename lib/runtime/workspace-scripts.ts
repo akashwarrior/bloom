@@ -1,3 +1,25 @@
+import { PREVIEW_INSPECTOR_PATH } from "./preview-inspector.ts";
+import {
+  MODEL_HIDDEN_FILE_PATTERNS,
+  MODEL_VISIBLE_ENV_EXAMPLE,
+} from "./source-limits.ts";
+
+const manifestDigest = String.raw`
+  function manifestDigest(root, manifests) {
+    const hash = crypto.createHash("sha256");
+    for (const manifest of manifests) {
+      hash.update(manifest + "\0");
+      try {
+        hash.update(fs.readFileSync(path.join(root, manifest)));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      hash.update("\0");
+    }
+    return hash.digest("hex");
+  }
+`;
+
 export const SCRIPTS = {
   processRunner: String.raw`
     const { spawn } = require("node:child_process");
@@ -55,6 +77,7 @@ export const SCRIPTS = {
     const crypto = require("node:crypto");
     const fs = require("node:fs");
     const path = require("node:path");
+    ${manifestDigest}
 
     const [
       root,
@@ -193,18 +216,7 @@ export const SCRIPTS = {
       fs.writeFileSync(activeProjectFile, projectId, "utf8");
     }
 
-    const hash = crypto.createHash("sha256");
-    for (const manifest of manifests) {
-      const target = path.join(rootPath, manifest);
-      hash.update(manifest + "\0");
-      try {
-        hash.update(fs.readFileSync(target));
-      } catch (err) {
-        if (err.code !== "ENOENT") throw err;
-      }
-      hash.update("\0");
-    }
-    const digest = hash.digest("hex");
+    const digest = manifestDigest(rootPath, manifests);
     let savedDigest = "";
     try { savedDigest = fs.readFileSync(depMarkerFile, "utf8").trim(); } catch {}
     const depsMatch = savedDigest === digest;
@@ -221,33 +233,45 @@ export const SCRIPTS = {
     process.stdout.write(JSON.stringify({ previewRunning, depsMatch }));
   `,
 
+  previewProbe: String.raw`
+    const fs = require("node:fs");
+    const net = require("node:net");
+    const [pidFile, port, logFile, limit, marker = ""] = process.argv.slice(1);
+    const text = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return ""; } };
+    let running = false;
+    try {
+      const pid = Number(text(pidFile));
+      if (Number.isInteger(pid) && pid > 0) { process.kill(pid, 0); running = true; }
+    } catch {}
+    let logs = "";
+    if (logFile) {
+      let fd;
+      try {
+        fd = fs.openSync(logFile, "r");
+        const size = fs.fstatSync(fd).size;
+        const buffer = Buffer.alloc(Math.min(size, Number(limit)));
+        const read = fs.readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+        logs = buffer.subarray(0, read).toString("utf8");
+      } catch {} finally { if (fd !== undefined) fs.closeSync(fd); }
+    }
+    const report = (listening) => {
+      socket.destroy();
+      process.stdout.write(JSON.stringify({ listening, running, logs, revisionId: marker ? text(marker).trim() || null : null }));
+    };
+    const socket = net.connect({ host: "127.0.0.1", port: Number(port), timeout: 500 });
+    socket.once("connect", () => report(true));
+    socket.once("error", () => report(false));
+    socket.once("timeout", () => report(false));
+  `,
+
   dependencyMarker: String.raw`
     const crypto = require("node:crypto");
     const fs = require("node:fs");
     const path = require("node:path");
-    const [root, marker, action, ...manifests] = process.argv.slice(1);
-    const hash = crypto.createHash("sha256");
-
-    for (const manifest of manifests) {
-      const target = path.join(root, manifest);
-      hash.update(manifest + "\0");
-      try {
-        hash.update(fs.readFileSync(target));
-      } catch (err) {
-        if (err.code !== "ENOENT") throw err;
-      }
-      hash.update("\0");
-    }
-
-    const digest = hash.digest("hex");
-    if (action === "write") {
-      fs.mkdirSync(path.dirname(marker), { recursive: true });
-      fs.writeFileSync(marker, digest, "utf8");
-    } else {
-      let saved = "";
-      try { saved = fs.readFileSync(marker, "utf8").trim(); } catch {}
-      process.exit(saved === digest ? 0 : 1);
-    }
+    ${manifestDigest}
+    const [root, marker, ...manifests] = process.argv.slice(1);
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, manifestDigest(root, manifests), "utf8");
   `,
 
   sourceSnapshotReader: String.raw`
@@ -275,7 +299,9 @@ export const SCRIPTS = {
     const metadataOnly = mode === "metadata";
     const strict = mode === "capture";
     const { paths, globs, search } = JSON.parse(Buffer.from(encodedFilter, "base64url").toString("utf8"));
+    const matchGlobs = globs ?? search?.globs;
     const requested = paths && new Set(paths);
+    const hiddenFromSearch = [${MODEL_HIDDEN_FILE_PATTERNS.join(", ")}];
     const utf8 = new TextDecoder("utf-8", { fatal: true });
     const hashBuffer = digestOnly ? Buffer.alloc(65_536) : null;
     function hashFile(file) {
@@ -309,7 +335,12 @@ export const SCRIPTS = {
           continue;
         }
         if (requested && !requested.has(relative)) continue;
-        if (globs && !globs.some((glob) => path.matchesGlob(relative, glob))) continue;
+        if (matchGlobs && !matchGlobs.some((glob) => path.matchesGlob(relative, glob))) continue;
+        if (search) {
+          if (relative === ${JSON.stringify(PREVIEW_INSPECTOR_PATH)}) continue;
+          const name = entry.name.toLowerCase();
+          if (name !== ${JSON.stringify(MODEL_VISIBLE_ENV_EXAMPLE)} && hiddenFromSearch.some((pattern) => pattern.test(name))) continue;
+        }
         if (!entry.isFile()) {
           if (strict) throw new Error("Unsupported source file: " + relative);
           if (digestOnly) {

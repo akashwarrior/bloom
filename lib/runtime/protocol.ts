@@ -14,6 +14,11 @@ export type RuntimeCommandInput = {
   timeoutMs: number;
 };
 
+export type RuntimeCommandOptions = {
+  /** Internal checks can skip collecting the workspace diff. */
+  trackChanges?: boolean;
+};
+
 export type RuntimeDiagnostic = {
   source: "runtime" | "preview";
   level: "error" | "warning" | "info";
@@ -22,13 +27,7 @@ export type RuntimeDiagnostic = {
 };
 
 type RuntimeStatus =
-  | "idle"
-  | "busy"
-  | "preparing"
-  | "installing"
-  | "starting"
-  | "ready"
-  | "error";
+  "idle" | "busy" | "preparing" | "installing" | "starting" | "ready" | "error";
 
 export type RuntimeState = {
   status: RuntimeStatus;
@@ -38,6 +37,20 @@ export type RuntimeState = {
   diagnostics: RuntimeDiagnostic[];
   error: string | null;
 };
+
+export function emptyRuntimeState(
+  status: RuntimeStatus = "idle",
+  error: string | null = null,
+): RuntimeState {
+  return {
+    status,
+    previewUrl: null,
+    revisionId: null,
+    logs: [],
+    diagnostics: [],
+    error,
+  };
+}
 
 export type RuntimeWorkspace = {
   projectId: string;

@@ -25,10 +25,7 @@ export function normalizeRuntimeOutput(out: string) {
       currentLine = "";
     } else if (character === "\b") {
       currentLine = currentLine.slice(0, -1);
-    } else if (
-      character === "\t" ||
-      character.charCodeAt(0) >= 0x20
-    ) {
+    } else if (character === "\t" || character.charCodeAt(0) >= 0x20) {
       currentLine += character;
     }
   }
@@ -48,7 +45,8 @@ const PAGE_RENDERED = /^\s*GET \S+ 200 /gm;
  * It keeps that failure until it is restarted, and the build error it shows is not in the project's code.
  */
 export function fontDownloadFailed(output: string) {
-  const last = (pattern: RegExp) => [...output.matchAll(pattern)].at(-1)?.index ?? -1;
+  const last = (pattern: RegExp) =>
+    [...output.matchAll(pattern)].at(-1)?.index ?? -1;
   return last(FONT_DOWNLOAD_FAILURE) > last(PAGE_RENDERED);
 }
 

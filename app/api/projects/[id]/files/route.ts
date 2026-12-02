@@ -24,21 +24,30 @@ function normalizedPath(path: string | undefined) {
 }
 
 /** The file tree of a revision (the current one by default), or one file's content with `?path=`. */
-export const GET = route(async (request, { params }: RouteContext<"/api/projects/[id]/files">) => {
-  const query = parseSearchParams(request, querySchema, "Invalid file request");
-  const path = normalizedPath(query.path);
-  const project = await requireProject(request, (await params).id);
-  const revisionId = query.revision ?? project.currentRevisionId;
-  if (!revisionId) {
-    if (path) throw new HttpError(404, "Project file not found");
-    return Response.json({ revisionId: null, files: [] });
-  }
-  try {
-    return Response.json(path
-      ? await getProjectRevisionFile(project.id, path, revisionId)
-      : await getProjectRevisionTree(project.id, revisionId));
-  } catch (error) {
-    if (error instanceof ProjectSourceNotFound) throw new HttpError(404, error.message);
-    throw error;
-  }
-});
+export const GET = route(
+  async (request, { params }: RouteContext<"/api/projects/[id]/files">) => {
+    const query = parseSearchParams(
+      request,
+      querySchema,
+      "Invalid file request",
+    );
+    const path = normalizedPath(query.path);
+    const project = await requireProject(request, (await params).id);
+    const revisionId = query.revision ?? project.currentRevisionId;
+    if (!revisionId) {
+      if (path) throw new HttpError(404, "Project file not found");
+      return Response.json({ revisionId: null, files: [] });
+    }
+    try {
+      return Response.json(
+        path
+          ? await getProjectRevisionFile(project.id, path, revisionId)
+          : await getProjectRevisionTree(project.id, revisionId),
+      );
+    } catch (error) {
+      if (error instanceof ProjectSourceNotFound)
+        throw new HttpError(404, error.message);
+      throw error;
+    }
+  },
+);

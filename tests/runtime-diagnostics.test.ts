@@ -11,10 +11,26 @@ test("a failed Google font download is told apart from an error in the project's
     "Error: Module not found: Can't resolve '@vercel/turbopack-next/internal/font/google/font'",
   ].join("\n");
   assert.equal(fontDownloadFailed(stuck), true);
-  assert.equal(fontDownloadFailed("There was an issue establishing a connection while requesting https://fonts.googleapis.com/css2?family=Sora"), true);
-  assert.equal(fontDownloadFailed("Error: Module not found: Can't resolve './missing-component'"), false);
-  assert.equal(fontDownloadFailed("✓ Compiled in 101ms\n GET / 200 in 53ms"), false);
+  assert.equal(
+    fontDownloadFailed(
+      "There was an issue establishing a connection while requesting https://fonts.googleapis.com/css2?family=Sora",
+    ),
+    true,
+  );
+  assert.equal(
+    fontDownloadFailed(
+      "Error: Module not found: Can't resolve './missing-component'",
+    ),
+    false,
+  );
+  assert.equal(
+    fontDownloadFailed("✓ Compiled in 101ms\n GET / 200 in 53ms"),
+    false,
+  );
   // A page rendered after the failure means the server recovered and needs no restart.
   assert.equal(fontDownloadFailed(`${stuck}\n GET / 500 in 10ms`), true);
-  assert.equal(fontDownloadFailed(`${stuck}\n GET / 200 in 41ms (next.js: 1.4ms)`), false);
+  assert.equal(
+    fontDownloadFailed(`${stuck}\n GET / 200 in 41ms (next.js: 1.4ms)`),
+    false,
+  );
 });

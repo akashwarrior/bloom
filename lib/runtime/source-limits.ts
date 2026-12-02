@@ -13,3 +13,11 @@ export const SOURCE_EXCLUDED_SEGMENTS = [
   "build",
   "bloom-generated-assets",
 ] as const;
+
+export const MODEL_VISIBLE_ENV_EXAMPLE = ".env.example";
+export const MODEL_HIDDEN_FILE_PATTERNS = [
+  /^\.env(?:\.|$)/i,
+  /(?:^|\.)credentials?(?:\.|$)/i,
+  /\.(?:pem|p12|pfx|key|tsbuildinfo)$/i,
+  /^(?:\.eslintcache|yarn-error\.log|(?:npm|pnpm|yarn)-debug\.log(?:\.\d+)?)$/i,
+];

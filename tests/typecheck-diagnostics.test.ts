@@ -73,7 +73,10 @@ test("extracts one location per file and scopes diagnostics to a file", () => {
     typeScriptErrorTextFor(perFileDiagnostics, "app/page.tsx"),
     "app/page.tsx(385,9): error TS17002: Expected corresponding JSX closing tag for 'div'.",
   );
-  assert.equal(typeScriptErrorTextFor(perFileDiagnostics, "app/layout.tsx"), null);
+  assert.equal(
+    typeScriptErrorTextFor(perFileDiagnostics, "app/layout.tsx"),
+    null,
+  );
 });
 
 test("represents skipped and unavailable checks without throwing", () => {

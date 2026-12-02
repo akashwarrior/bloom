@@ -11,10 +11,19 @@ test("servers and watch modes are rejected by the command, not by words inside a
     ["node", ["node_modules/next/dist/bin/next", "dev"]],
     ["pnpm", ["exec", "vitest", "--watch"]],
   ] as const) {
-    assert.throws(() => assertForegroundCommand(executable, [...args]), /Persistent development servers/, `${executable} ${args.join(" ")}`);
+    assert.throws(
+      () => assertForegroundCommand(executable, [...args]),
+      /Persistent development servers/,
+      `${executable} ${args.join(" ")}`,
+    );
   }
-  const script = "const fs=require('fs'); let t=fs.readFileSync('app/page.tsx','utf8'); t=t.replace('Start speaking', 'Start free'); // serve the dev copy\nfs.writeFileSync('app/page.tsx', t)";
+  const script =
+    "const fs=require('fs'); let t=fs.readFileSync('app/page.tsx','utf8'); t=t.replace('Start speaking', 'Start free'); // serve the dev copy\nfs.writeFileSync('app/page.tsx', t)";
   assert.doesNotThrow(() => assertForegroundCommand("node", ["-e", script]));
-  assert.doesNotThrow(() => assertForegroundCommand("pnpm", ["exec", "tsc", "--noEmit"]));
-  assert.doesNotThrow(() => assertForegroundCommand("pnpm", ["exec", "tsx", "scripts/start.ts"]));
+  assert.doesNotThrow(() =>
+    assertForegroundCommand("pnpm", ["exec", "tsc", "--noEmit"]),
+  );
+  assert.doesNotThrow(() =>
+    assertForegroundCommand("pnpm", ["exec", "tsx", "scripts/start.ts"]),
+  );
 });

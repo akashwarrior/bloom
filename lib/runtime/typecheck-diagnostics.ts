@@ -138,7 +138,8 @@ export function unavailableTypeScriptValidation(
       outputTruncated: false,
     },
     tscError: boundedMessage(
-      `TypeScript check could not run. The source changes were preserved.${detail ? `\n${detail}` : ""
+      `TypeScript check could not run. The source changes were preserved.${
+        detail ? `\n${detail}` : ""
       }`,
     ),
   };

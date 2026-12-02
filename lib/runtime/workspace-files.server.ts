@@ -1,7 +1,11 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
-import { PREVIEW_INSPECTOR_CONTENT, PREVIEW_INSPECTOR_MARKER, PREVIEW_INSPECTOR_PATH } from "@/lib/runtime/preview-inspector";
+import {
+  PREVIEW_INSPECTOR_CONTENT,
+  PREVIEW_INSPECTOR_MARKER,
+  PREVIEW_INSPECTOR_PATH,
+} from "@/lib/runtime/preview-inspector";
 import type { RuntimeWorkspace } from "@/lib/runtime/protocol";
 import type { CodeSearchInput } from "@/lib/runtime/source-files.server";
 import {
@@ -19,21 +23,12 @@ export const DEPENDENCY_MANIFESTS = [
 
 export const COMMAND_OUTPUT_LIMIT = 100_000;
 export const SNAPSHOT_OUTPUT_LIMIT = 32_000_000;
+// A JSON-escaped log byte can take six bytes, plus the rest of the report.
+export const PREVIEW_PROBE_OUTPUT_LIMIT = 6 * COMMAND_OUTPUT_LIMIT + 1_024;
 
 const INSPECTOR_DIGEST = createHash("sha256")
   .update(PREVIEW_INSPECTOR_CONTENT, "utf8")
   .digest("hex");
-
-export const PROJECT_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="7" fill="#0a0a0a"/>
-  <g stroke="#ffffff" stroke-width="3.2" stroke-linecap="round">
-    <line x1="16" y1="6" x2="16" y2="26"/>
-    <line x1="7.3" y1="11" x2="24.7" y2="21"/>
-    <line x1="24.7" y1="11" x2="7.3" y2="21"/>
-  </g>
-</svg>
-`;
-
 
 export type CommandResult = {
   exitCode: number;
@@ -43,26 +38,99 @@ export type CommandResult = {
   outputTruncated: boolean;
 };
 
-export type SyncMode = "reset" | "replace" | "overlay";
-export type SnapshotMode = "full" | "digest" | "capture" | "metadata" | "search";
-export type SnapshotFilter = { paths?: string[]; globs?: string[]; search?: CodeSearchInput };
+export function previewWorkspaceFiles({
+  files,
+  assets = [],
+}: RuntimeWorkspace) {
+  const result = [...files, ...assets];
+  if (!files.some(({ path }) => path === PREVIEW_INSPECTOR_PATH)) {
+    result.push({
+      path: PREVIEW_INSPECTOR_PATH,
+      content: PREVIEW_INSPECTOR_CONTENT,
+    });
+  }
+  return result;
+}
 
-export function workspacePayload(files: RuntimeWorkspace["files"], deletedPaths: string[]) {
+export function pnpmArgs(args: string[]) {
+  return ["--config.dangerouslyAllowAllBuilds=true", ...args];
+}
+
+export function processSpec(executable: string, args: string[]) {
+  return Buffer.from(JSON.stringify([executable, ...args])).toString(
+    "base64url",
+  );
+}
+
+export function previewProcessSpec(root: string, port: number) {
+  return processSpec("node", [
+    `${root}/node_modules/next/dist/bin/next`,
+    "dev",
+    "--turbopack",
+    "--hostname",
+    "0.0.0.0",
+    "--port",
+    String(port),
+  ]);
+}
+
+export type PreviewProbe = {
+  listening: boolean;
+  running: boolean;
+  logs: string;
+  revisionId: string | null;
+};
+
+export type SyncMode = "reset" | "replace" | "overlay";
+export type SnapshotMode =
+  "full" | "digest" | "capture" | "metadata" | "search";
+export type SnapshotFilter = {
+  paths?: string[];
+  globs?: string[];
+  search?: CodeSearchInput;
+};
+
+export function parseWorkspaceSearch(output: string) {
+  return JSON.parse(output) as {
+    matches: { path: string; line: number; column: number; preview: string }[];
+    searchedFiles: number;
+    truncated: boolean;
+  };
+}
+
+export function workspacePayload(
+  files: RuntimeWorkspace["files"],
+  deletedPaths: string[],
+) {
   return JSON.stringify(
-    files.map((file) => ({
-      path: file.path,
-      content:
-        file.encoding === "base64"
-          ? file.content
-          : Buffer.from(file.content, "utf8").toString("base64"),
-    })).concat(deletedPaths.map((path) => ({ path, content: "", remove: true }))),
+    files
+      .map((file) => ({
+        path: file.path,
+        content:
+          file.encoding === "base64"
+            ? file.content
+            : Buffer.from(file.content, "utf8").toString("base64"),
+      }))
+      .concat(
+        deletedPaths.map((path) => ({ path, content: "", remove: true })),
+      ),
   );
 }
 
 export function parseWorkspaceSnapshot(output: string, mode?: SnapshotMode) {
-  let files: Array<{ path: string; content: string; size: number; binary: boolean }>;
+  let files: Array<{
+    path: string;
+    content: string;
+    size: number;
+    binary: boolean;
+  }>;
   try {
-    files = JSON.parse(output) as Array<{ path: string; content: string; size: number; binary: boolean }>;
+    files = JSON.parse(output) as Array<{
+      path: string;
+      content: string;
+      size: number;
+      binary: boolean;
+    }>;
   } catch {
     throw new Error("Project source snapshot was invalid");
   }
@@ -81,7 +149,9 @@ export function parseWorkspaceSnapshot(output: string, mode?: SnapshotMode) {
     }
 
     if (mode === "metadata") {
-      return file.path === PREVIEW_INSPECTOR_PATH ? [] : [{ path: file.path, content: "", size: file.size }];
+      return file.path === PREVIEW_INSPECTOR_PATH
+        ? []
+        : [{ path: file.path, content: "", size: file.size }];
     }
     if (mode === "digest") {
       return file.path === PREVIEW_INSPECTOR_PATH &&
@@ -90,7 +160,10 @@ export function parseWorkspaceSnapshot(output: string, mode?: SnapshotMode) {
         : [{ path: file.path, content: file.content }];
     }
 
-    if (file.binary) return [{ path: file.path, content: file.content, encoding: "base64" as const }];
+    if (file.binary)
+      return [
+        { path: file.path, content: file.content, encoding: "base64" as const },
+      ];
     const content = Buffer.from(file.content, "base64").toString("utf8");
     return file.path === PREVIEW_INSPECTOR_PATH &&
       content.startsWith(PREVIEW_INSPECTOR_MARKER)
@@ -127,8 +200,13 @@ export function changedFiles(
     });
 }
 
-export function snapshotArgs(root: string, mode: SnapshotMode, filter: SnapshotFilter) {
-  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+export function snapshotArgs(
+  root: string,
+  mode: SnapshotMode,
+  filter: SnapshotFilter,
+) {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
   return [
     root,
     encode(SOURCE_EXCLUDED_SEGMENTS),

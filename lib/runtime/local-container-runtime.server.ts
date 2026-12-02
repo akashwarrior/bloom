@@ -5,16 +5,23 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { containerNameFor } from "@/lib/runtime/container-slot.server";
 import {
   PREVIEW_INSPECTOR_CONTENT,
   PREVIEW_INSPECTOR_PATH,
 } from "@/lib/runtime/preview-inspector";
-import type {
-  RuntimeCommandInput,
-  RuntimeState,
-  RuntimeWorkspace,
+import {
+  emptyRuntimeState,
+  type RuntimeCommandInput,
+  type RuntimeCommandOptions,
+  type RuntimeState,
+  type RuntimeWorkspace,
 } from "@/lib/runtime/protocol";
-import { CREATE_PROJECT_ARGS, PROJECT_DEPENDENCY_STEPS, PROJECT_TEMPLATE_FILES, PROJECT_TEMPLATE_REMOVED, PROJECT_TEMPLATE_SIGNATURE } from "@/lib/runtime/project-template";
+import {
+  PROJECT_TEMPLATE_REF,
+  PROJECT_TEMPLATE_REPO,
+  PROJECT_TEMPLATE_SIGNATURE,
+} from "@/lib/runtime/project-template";
 import {
   diagnosticsFromOutput,
   fontDownloadFailed,
@@ -23,21 +30,34 @@ import {
 
 import { SCRIPTS } from "@/lib/runtime/workspace-scripts";
 import {
-  changedFiles, parseWorkspaceSnapshot, snapshotArgs, workspacePayload,
-  COMMAND_OUTPUT_LIMIT, DEPENDENCY_MANIFESTS, PROJECT_ICON_SVG, SNAPSHOT_OUTPUT_LIMIT,
-  type CommandResult, type SnapshotFilter, type SnapshotMode, type SyncMode,
+  changedFiles,
+  parseWorkspaceSearch,
+  parseWorkspaceSnapshot,
+  pnpmArgs,
+  previewProcessSpec,
+  previewWorkspaceFiles,
+  processSpec,
+  snapshotArgs,
+  workspacePayload,
+  COMMAND_OUTPUT_LIMIT,
+  DEPENDENCY_MANIFESTS,
+  PREVIEW_PROBE_OUTPUT_LIMIT,
+  SNAPSHOT_OUTPUT_LIMIT,
+  type CommandResult,
+  type PreviewProbe,
+  type SnapshotFilter,
+  type SnapshotMode,
+  type SyncMode,
 } from "@/lib/runtime/workspace-files.server";
 
-
-const CONTAINER_NAME = process.env.BLOOM_RUNTIME_CONTAINER ?? "bloom-runtime";
 const CONTAINER_MEMORY = "4g";
 const CONTAINER_CPUS = "4";
 const PREVIEW_PORT = 3000;
 
-const NODE_IMAGE = "node:24-bookworm-slim";
+const NODE_IMAGE = "node:26-bookworm-slim";
 const BASE_IMAGE_PACKAGES = ["git", "ca-certificates"];
 const BASE_IMAGE_REPOSITORY = "bloom-nextjs-base";
-const BASE_IMAGE_BUILD_VERSION = "8";
+const BASE_IMAGE_BUILD_VERSION = "9";
 const BASE_IMAGE_HASH = createHash("sha256")
   .update(
     JSON.stringify({
@@ -56,14 +76,12 @@ const BASE_IMAGE_LABEL = "bloom.base-image";
 
 const WORKSPACE_DIR = "/workspace";
 const TEMPLATE_DIR = "/opt/bloom-template";
-const PROJECT_SCAFFOLD_DIR = "bloom-project";
 const PNPM_STORE_VOLUME = "bloom-pnpm-store";
 const PNPM_STORE_DIR = "/pnpm/store";
 
 const ACTIVE_PROJECT_FILE = "/tmp/bloom-active-project-id";
 const PREVIEW_PID_FILE = "/tmp/bloom-preview.pid";
 const PREVIEW_LOG_FILE = "/tmp/bloom-preview.log";
-const PROJECT_INIT_MARKER = `${WORKSPACE_DIR}/node_modules/.bloom-project-initialized`;
 const DEPENDENCY_MARKER_FILE = `${WORKSPACE_DIR}/node_modules/.bloom-manifest-hash`;
 
 const DEFAULT_TIMEOUT_MS = 4 * 60_000;
@@ -77,17 +95,47 @@ type DockerOptions = {
   outputLimit?: number;
 };
 
-type ContainerInfo = {
-  exists: boolean;
-  running: boolean;
-  projectId: string | null;
-  baseImage: string | null;
+type ContainerInfo =
+  | { exists: false; running: false; projectId: null }
+  | {
+      exists: true;
+      id: string;
+      running: boolean;
+      projectId: string;
+      baseImage: string;
+    };
+
+type ContainerSlot = {
+  name: string;
+  queue: Promise<void>;
+  activeProjectId: string | null;
+  cachedPublishedPort: number | null;
 };
 
-let runtimeQueue: Promise<void> = Promise.resolve();
-let activeContainerProjectId: string | null = null;
-let cachedPublishedPort: number | null = null;
+const runtimeGlobal = globalThis as typeof globalThis & {
+  bloomContainerSlots?: Map<string, ContainerSlot>;
+  bloomBaseImageBuild?: Promise<string> | null;
+};
 
+const containerSlots = (runtimeGlobal.bloomContainerSlots ??= new Map());
+
+function getSlot(containerName: string): ContainerSlot {
+  let slot = containerSlots.get(containerName);
+  if (!slot) {
+    slot = {
+      name: containerName,
+      queue: Promise.resolve(),
+      activeProjectId: null,
+      cachedPublishedPort: null,
+    };
+    containerSlots.set(containerName, slot);
+  }
+  return slot;
+}
+
+function getSlotForProject(projectId: string): ContainerSlot {
+  return getSlot(containerNameFor(projectId));
+}
 
 function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) {
@@ -95,39 +143,70 @@ function throwIfAborted(signal?: AbortSignal) {
   }
 }
 
-async function withRuntimeLock<T>(
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason ?? new Error("Runtime operation cancelled"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new Error("Runtime operation cancelled"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function withSlotLock<T>(
+  slot: ContainerSlot,
   operation: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  const previous = runtimeQueue;
+  throwIfAborted(signal);
+
+  const previous = slot.queue;
   let release!: () => void;
-  runtimeQueue = new Promise<void>((resolve) => {
+  slot.queue = new Promise<void>((resolve) => {
     release = resolve;
   });
 
-  await previous;
+  let acquired = false;
   try {
+    await raceWithAbort(previous, signal);
+    acquired = true;
     throwIfAborted(signal);
     return await operation();
   } finally {
-    release();
+    if (acquired) {
+      release();
+    } else {
+      void previous.finally(() => release());
+    }
   }
 }
 
 function pnpmCommand(args: string[]) {
   return {
-    executable: "corepack",
-    args: ["pnpm", "--config.dangerouslyAllowAllBuilds=true", ...args],
+    executable: "pnpm",
+    args: pnpmArgs(args),
   };
 }
 
-function processSpec(executable: string, args: string[]) {
-  return Buffer.from(JSON.stringify([executable, ...args]), "utf8").toString(
-    "base64url",
-  );
-}
-
-function sharedContainerArgs() {
+function sharedContainerArgs({ sharedMetadataCache = false } = {}) {
   return [
     "--memory",
     CONTAINER_MEMORY,
@@ -154,18 +233,14 @@ function sharedContainerArgs() {
     "--env",
     "HOME=/tmp/bloom-home",
     "--env",
-    "COREPACK_HOME=/root/.cache/node/corepack",
-    "--env",
     "NODE_OPTIONS=--max-old-space-size=3072",
     "--env",
     "NEXT_TELEMETRY_DISABLED=1",
     "--env",
-    "COREPACK_ENABLE_DOWNLOAD_PROMPT=0",
-    "--env",
     "PNPM_CONFIG_PREFER_OFFLINE=true",
     "--env",
-    // Keep registry metadata across container replacements, including the image builder.
-    `PNPM_CONFIG_CACHE_DIR=${PNPM_STORE_DIR}/metadata`,
+    // Keep per-container metadata cache in /tmp so parallel containers do not race on lockfiles.
+    `PNPM_CONFIG_CACHE_DIR=${sharedMetadataCache ? `${PNPM_STORE_DIR}/metadata` : "/tmp/pnpm-metadata"}`,
     "--env",
     `PNPM_STORE_DIR=${PNPM_STORE_DIR}`,
     "--env",
@@ -175,7 +250,7 @@ function sharedContainerArgs() {
 
 function builderContainerArgs() {
   return [
-    ...sharedContainerArgs(),
+    ...sharedContainerArgs({ sharedMetadataCache: true }),
     "--cap-add",
     "CHOWN",
     "--cap-add",
@@ -189,12 +264,18 @@ function builderContainerArgs() {
 
 function dockerError(action: string, result: CommandResult) {
   const details = normalizeRuntimeOutput(result.stderr || result.stdout);
-  if (/permission denied.*docker|docker\.sock.*permission denied/i.test(details)) {
+  if (
+    /permission denied.*docker|docker\.sock.*permission denied/i.test(details)
+  ) {
     return new Error(
       "Bloom cannot access the Docker daemon. Start rootless Docker for your user, or grant your user access to the running Docker daemon, then restart Bloom.",
     );
   }
-  if (/cannot connect to the docker daemon|is the docker daemon running/i.test(details)) {
+  if (
+    /cannot connect to the docker daemon|is the docker daemon running/i.test(
+      details,
+    )
+  ) {
     return new Error(
       "Bloom cannot connect to Docker. Start the Docker daemon (rootless is recommended for local development) and try again.",
     );
@@ -202,7 +283,10 @@ function dockerError(action: string, result: CommandResult) {
   return new Error(`${action} failed${details ? `:\n${details}` : ""}`);
 }
 
-function docker(args: string[], options?: DockerOptions): Promise<CommandResult> {
+function docker(
+  args: string[],
+  options?: DockerOptions,
+): Promise<CommandResult> {
   return new Promise<CommandResult>((resolve, reject) => {
     const signal = options?.signal;
     if (signal?.aborted) {
@@ -211,11 +295,7 @@ function docker(args: string[], options?: DockerOptions): Promise<CommandResult>
     }
 
     const child = spawn("docker", args, {
-      stdio: [
-        options?.stdin === undefined ? "ignore" : "pipe",
-        "pipe",
-        "pipe",
-      ],
+      stdio: [options?.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       env: process.env,
     });
 
@@ -293,7 +373,8 @@ function docker(args: string[], options?: DockerOptions): Promise<CommandResult>
       }
 
       resolve({
-        exitCode: code ?? (timedOut ? 124 : childSignal === "SIGKILL" ? 137 : 1),
+        exitCode:
+          code ?? (timedOut ? 124 : childSignal === "SIGKILL" ? 137 : 1),
         stdout: Buffer.concat(stdoutChunks, stdoutBytes).toString("utf8"),
         stderr: Buffer.concat(stderrChunks, stderrBytes).toString("utf8"),
         timedOut,
@@ -325,7 +406,11 @@ function execNode(
   );
 }
 
-async function terminateProcess(name: string, pidFile: string, waitForPidMs = 0) {
+async function terminateProcess(
+  name: string,
+  pidFile: string,
+  waitForPidMs = 0,
+) {
   const result = await execNode(
     name,
     SCRIPTS.processKiller,
@@ -365,68 +450,86 @@ async function containerCommand(
   }
 }
 
-
 async function inspectContainer(
-  name: string,
+  slot: ContainerSlot,
   signal?: AbortSignal,
+  { readOnly = false } = {},
 ): Promise<ContainerInfo> {
   const result = await docker(
     [
+      "container",
       "inspect",
       "--format",
-      `{{.State.Running}}|{{index .Config.Labels "${PROJECT_LABEL}"}}|{{index .Config.Labels "${BASE_IMAGE_LABEL}"}}`,
-      name,
+      `{{.Id}}|{{.State.Running}}|{{index .Config.Labels "${PROJECT_LABEL}"}}|{{index .Config.Labels "${BASE_IMAGE_LABEL}"}}`,
+      slot.name,
     ],
     { signal, timeoutMs: 30_000 },
   );
 
   if (result.exitCode === 0) {
-    const [runningStr, labelProjectId, baseImage] = result.stdout
+    const [id, runningStr, labelProjectId, baseImage] = result.stdout
       .trimEnd()
       .split("|", 4);
+    if (
+      !id ||
+      !labelProjectId ||
+      labelProjectId === "<no value>" ||
+      !baseImage?.startsWith(`${BASE_IMAGE_REPOSITORY}:`)
+    ) {
+      throw new Error(`Docker container "${slot.name}" is not a Bloom runtime`);
+    }
     const running = runningStr === "true";
 
+    let detectedProjectId = slot.activeProjectId;
+
     if (!running) {
-      activeContainerProjectId = null;
-      cachedPublishedPort = null;
-    } else if (!activeContainerProjectId && name === CONTAINER_NAME) {
+      detectedProjectId = null;
+      if (!readOnly) {
+        slot.activeProjectId = null;
+        slot.cachedPublishedPort = null;
+      }
+    } else if (!detectedProjectId) {
       const activeFile = await docker(
-        ["exec", name, "sh", "-lc", `cat ${ACTIVE_PROJECT_FILE} 2>/dev/null || true`],
+        [
+          "exec",
+          slot.name,
+          "sh",
+          "-lc",
+          `cat ${ACTIVE_PROJECT_FILE} 2>/dev/null || true`,
+        ],
         { signal, timeoutMs: 5_000 },
       );
       const fromFile = activeFile.stdout.trim();
       if (fromFile) {
-        activeContainerProjectId = fromFile;
+        detectedProjectId = fromFile;
+        if (!readOnly) {
+          slot.activeProjectId = fromFile;
+        }
       }
     }
 
-    const effectiveProjectId =
-      (name === CONTAINER_NAME && activeContainerProjectId) ||
-      (labelProjectId && labelProjectId !== "<no value>" ? labelProjectId : null);
-
     return {
       exists: true,
+      id,
       running,
-      projectId: effectiveProjectId,
-      baseImage: baseImage && baseImage !== "<no value>" ? baseImage : null,
+      projectId: detectedProjectId || labelProjectId,
+      baseImage,
     };
   }
 
   if (/no such (object|container)/i.test(result.stderr)) {
-    activeContainerProjectId = null;
-    cachedPublishedPort = null;
-    return { exists: false, running: false, projectId: null, baseImage: null };
+    if (!readOnly) {
+      slot.activeProjectId = null;
+      slot.cachedPublishedPort = null;
+    }
+    return { exists: false, running: false, projectId: null };
   }
 
   throw dockerError("Inspecting project container", result);
 }
 
-async function removeContainer(name: string, signal?: AbortSignal) {
-  if (name === CONTAINER_NAME) {
-    activeContainerProjectId = null;
-    cachedPublishedPort = null;
-  }
-  const result = await docker(["rm", "--force", name], {
+async function removeContainer(idOrName: string, signal?: AbortSignal) {
+  const result = await docker(["rm", "--force", idOrName], {
     signal,
     timeoutMs: 60_000,
   });
@@ -436,7 +539,7 @@ async function removeContainer(name: string, signal?: AbortSignal) {
 }
 
 async function createContainer(
-  name: string,
+  slot: ContainerSlot,
   projectId: string,
   baseImage: string,
   signal?: AbortSignal,
@@ -446,7 +549,7 @@ async function createContainer(
       "run",
       "--detach",
       "--name",
-      name,
+      slot.name,
       "--label",
       `${PROJECT_LABEL}=${projectId}`,
       "--label",
@@ -465,142 +568,100 @@ async function createContainer(
   if (result.exitCode !== 0) {
     throw dockerError("Creating project container", result);
   }
-  if (name === CONTAINER_NAME) {
-    activeContainerProjectId = projectId;
-    cachedPublishedPort = null;
-  }
+  slot.activeProjectId = projectId;
+  slot.cachedPublishedPort = null;
 }
 
-async function startContainer(name: string, signal?: AbortSignal) {
-  const result = await docker(["start", name], {
+async function startContainer(slot: ContainerSlot, signal?: AbortSignal) {
+  const result = await docker(["start", slot.name], {
     signal,
     timeoutMs: 60_000,
   });
   if (result.exitCode !== 0) {
     throw dockerError("Starting project container", result);
   }
-  if (name === CONTAINER_NAME) {
-    cachedPublishedPort = null;
-  }
+  slot.cachedPublishedPort = null;
 }
 
 async function ensureProjectContainer(
+  slot: ContainerSlot,
   projectId: string,
   signal?: AbortSignal,
-): Promise<{ switchedProject: boolean }> {
+) {
+  const info = await inspectContainer(slot, signal);
   const baseImage = await ensureBaseImage(signal);
-  const info = await inspectContainer(CONTAINER_NAME, signal);
 
   if (info.exists && info.baseImage !== baseImage) {
-    await removeContainer(CONTAINER_NAME, signal);
-    await createContainer(CONTAINER_NAME, projectId, baseImage, signal);
-    return { switchedProject: false };
+    await removeContainer(info.id, signal);
+    await createContainer(slot, projectId, baseImage, signal);
+    return;
   }
   if (!info.exists) {
-    await createContainer(CONTAINER_NAME, projectId, baseImage, signal);
-    return { switchedProject: false };
+    await createContainer(slot, projectId, baseImage, signal);
+    return;
   }
   if (!info.running) {
-    await startContainer(CONTAINER_NAME, signal);
+    await startContainer(slot, signal);
   }
 
-  const switchedProject = info.projectId !== projectId;
-  activeContainerProjectId = projectId;
-  return { switchedProject };
+  slot.activeProjectId = projectId;
 }
 
 async function initializeProject(name: string, signal?: AbortSignal) {
-  const check = await execNode(
-    name,
-    SCRIPTS.projectInitMarker,
-    [PROJECT_INIT_MARKER, "check"],
-    { signal, timeoutMs: 30_000 },
-  );
-  if (check.exitCode === 0) return;
-
-  const source = `${WORKSPACE_DIR}/${PROJECT_SCAFFOLD_DIR}`;
-  const cleanup = await containerCommand(
+  const cloned = await containerCommand(
     name,
     [
-      "node",
-      "-e",
-      "require('node:fs').rmSync(process.argv[1], { recursive: true, force: true })",
-      source,
+      "sh",
+      "-lc",
+      [
+        "set -eu",
+        'find "$1" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +',
+        'git init -q "$1"',
+        'git -C "$1" remote add origin "$2"',
+        'git -C "$1" fetch --depth 1 origin "$3"',
+        'git -C "$1" checkout -q --detach FETCH_HEAD',
+        'rm -rf "$1/.git"',
+      ].join("\n"),
+      "bloom-clone-template",
+      WORKSPACE_DIR,
+      PROJECT_TEMPLATE_REPO,
+      PROJECT_TEMPLATE_REF,
     ],
-    signal,
-    60_000,
-    WORKSPACE_DIR,
-  );
-  if (cleanup.exitCode !== 0) {
-    throw dockerError("Preparing the project workspace", cleanup);
-  }
-
-  const init = pnpmCommand(CREATE_PROJECT_ARGS(PROJECT_SCAFFOLD_DIR));
-  const initialized = await containerCommand(
-    name,
-    [init.executable, ...init.args],
     signal,
     PROJECT_INIT_TIMEOUT_MS,
     WORKSPACE_DIR,
   );
-  if (initialized.exitCode !== 0) {
-    throw dockerError("Creating the project", initialized);
+  if (cloned.exitCode !== 0) {
+    throw dockerError("Cloning the project template", cloned);
   }
 
-  for (const step of PROJECT_DEPENDENCY_STEPS) {
-    const dependencies = pnpmCommand(step);
-    const changed = await containerCommand(
-      name,
-      [dependencies.executable, ...dependencies.args],
-      signal,
-      PROJECT_INIT_TIMEOUT_MS,
-      source,
-    );
-    if (changed.exitCode !== 0) {
-      throw dockerError("Setting up the project's dependencies", changed);
-    }
-  }
-
-  const moved = await containerCommand(
+  // Add "--frozen-lockfile" once pnpm-lock.yaml is committed in the template repo.
+  const install = pnpmCommand(["install", "--prefer-offline"]);
+  const installed = await containerCommand(
     name,
-    ["node", "-e", SCRIPTS.projectMover, WORKSPACE_DIR, PROJECT_SCAFFOLD_DIR],
+    [install.executable, ...install.args],
     signal,
-    60_000,
+    PROJECT_INIT_TIMEOUT_MS,
     WORKSPACE_DIR,
   );
-  if (moved.exitCode !== 0) {
-    throw dockerError("Moving the generated project into the workspace", moved);
+  if (installed.exitCode !== 0) {
+    throw dockerError("Installing project template dependencies", installed);
   }
 
+  // Keep Bloom's internal preview inspector injected here so the repo stays decoupled.
   await syncAndCheckWorkspace(
     name,
     "",
-    [
-      { path: "app/icon.svg", content: PROJECT_ICON_SVG },
-      { path: PREVIEW_INSPECTOR_PATH, content: PREVIEW_INSPECTOR_CONTENT },
-      ...PROJECT_TEMPLATE_FILES,
-    ],
+    [{ path: PREVIEW_INSPECTOR_PATH, content: PREVIEW_INSPECTOR_CONTENT }],
     "overlay",
     signal,
-    PROJECT_TEMPLATE_REMOVED,
   );
-
-  const marked = await execNode(
-    name,
-    SCRIPTS.projectInitMarker,
-    [PROJECT_INIT_MARKER, "write"],
-    { signal, timeoutMs: 30_000 },
-  );
-  if (marked.exitCode !== 0) {
-    throw dockerError("Recording project initialization", marked);
-  }
 
   await writeDependencyMarker(name, signal);
 }
 
-async function ensureBaseImage(signal?: AbortSignal) {
+async function buildBaseImageIfMissing() {
   const inspected = await docker(["image", "inspect", BASE_IMAGE], {
-    signal,
     timeoutMs: 30_000,
   });
   if (inspected.exitCode === 0) {
@@ -626,22 +687,24 @@ async function ensureBaseImage(signal?: AbortSignal) {
       "-f",
       "/dev/null",
     ],
-    { signal, timeoutMs: 4 * 60_000 },
+    { timeoutMs: 4 * 60_000 },
   );
   if (created.exitCode !== 0) {
     throw dockerError("Creating the prepared runtime image builder", created);
   }
 
   try {
-    console.info("[bloom-runtime] Step 1/5: Installing system packages & pnpm...");
+    console.info(
+      "[bloom-runtime] Step 1/5: Installing system packages & pnpm...",
+    );
     const setupPackages = await containerCommand(
       builder,
       [
         "sh",
         "-lc",
-        `apt-get update && apt-get install --yes --no-install-recommends ${BASE_IMAGE_PACKAGES.join(" ")} && apt-get clean && rm -rf /var/lib/apt/lists/* && corepack enable pnpm`,
+        `apt-get update && apt-get install --yes --no-install-recommends ${BASE_IMAGE_PACKAGES.join(" ")} && apt-get clean && rm -rf /var/lib/apt/lists/* && npm install -g --no-audit --no-fund pnpm`,
       ],
-      signal,
+      undefined,
       4 * 60_000,
       WORKSPACE_DIR,
     );
@@ -652,7 +715,7 @@ async function ensureBaseImage(signal?: AbortSignal) {
     console.info(
       "[bloom-runtime] Step 2/5: Scaffolding Next.js & installing ui-sdk...",
     );
-    await initializeProject(builder, signal);
+    await initializeProject(builder);
 
     console.info(
       "[bloom-runtime] Step 3/5: Saving clean source template to /opt/bloom-template...",
@@ -661,7 +724,7 @@ async function ensureBaseImage(signal?: AbortSignal) {
       builder,
       SCRIPTS.copyTemplate,
       [WORKSPACE_DIR, TEMPLATE_DIR],
-      { signal, timeoutMs: 60_000 },
+      { timeoutMs: 60_000 },
     );
     if (copiedTemplate.exitCode !== 0) {
       throw dockerError("Saving clean template directory", copiedTemplate);
@@ -674,12 +737,11 @@ async function ensureBaseImage(signal?: AbortSignal) {
       builder,
       SCRIPTS.warmupNext,
       [WORKSPACE_DIR, String(PREVIEW_PORT)],
-      { signal, timeoutMs: 2 * 60_000 },
+      { timeoutMs: 2 * 60_000 },
     );
 
     console.info("[bloom-runtime] Step 5/5: Committing prepared base image...");
     const committed = await docker(["commit", builder, BASE_IMAGE], {
-      signal,
       timeoutMs: 4 * 60_000,
     });
     if (committed.exitCode !== 0) {
@@ -694,12 +756,24 @@ async function ensureBaseImage(signal?: AbortSignal) {
   return BASE_IMAGE;
 }
 
+async function ensureBaseImage(signal?: AbortSignal) {
+  throwIfAborted(signal);
+  if (!runtimeGlobal.bloomBaseImageBuild) {
+    runtimeGlobal.bloomBaseImageBuild = buildBaseImageIfMissing().finally(
+      () => {
+        runtimeGlobal.bloomBaseImageBuild = null;
+      },
+    );
+    runtimeGlobal.bloomBaseImageBuild.catch(() => undefined);
+  }
+  return raceWithAbort(runtimeGlobal.bloomBaseImageBuild, signal);
+}
 
 async function writeDependencyMarker(name: string, signal?: AbortSignal) {
   const result = await execNode(
     name,
     SCRIPTS.dependencyMarker,
-    [WORKSPACE_DIR, DEPENDENCY_MARKER_FILE, "write", ...DEPENDENCY_MANIFESTS],
+    [WORKSPACE_DIR, DEPENDENCY_MARKER_FILE, ...DEPENDENCY_MANIFESTS],
     { signal, timeoutMs: 30_000 },
   );
   if (result.exitCode !== 0) {
@@ -748,24 +822,24 @@ async function syncAndCheckWorkspace(
 async function syncWorkspaceAndDeps(
   name: string,
   workspace: RuntimeWorkspace,
-  switchedProject: boolean,
   signal?: AbortSignal,
   deletedPaths?: string[],
 ): Promise<{ previewNeedsStart: boolean }> {
   const isFreshEmpty =
     workspace.revisionId === null && workspace.files.length === 0;
-  const inspector = workspace.files.some(
-    (file) => file.path === PREVIEW_INSPECTOR_PATH,
-  )
-    ? []
-    : [{ path: PREVIEW_INSPECTOR_PATH, content: PREVIEW_INSPECTOR_CONTENT }];
-
-  const mode: SyncMode = deletedPaths ? "overlay" : isFreshEmpty || switchedProject ? "reset" : "replace";
+  // A saved revision already carries its complete source, even when switching projects.
+  const mode: SyncMode = deletedPaths
+    ? "overlay"
+    : isFreshEmpty
+      ? "reset"
+      : "replace";
 
   const { previewRunning, depsMatch } = await syncAndCheckWorkspace(
     name,
     workspace.projectId,
-    [...workspace.files, ...(workspace.assets ?? []), ...(deletedPaths ? [] : inspector)],
+    mode === "overlay"
+      ? [...workspace.files, ...(workspace.assets ?? [])]
+      : previewWorkspaceFiles(workspace),
     mode,
     signal,
     deletedPaths,
@@ -773,7 +847,8 @@ async function syncWorkspaceAndDeps(
 
   let dependenciesChanged = false;
   if (
-    (deletedPaths || workspace.files.some((file) => file.path === "package.json")) &&
+    (deletedPaths ||
+      workspace.files.some((file) => file.path === "package.json")) &&
     !depsMatch
   ) {
     const command = pnpmCommand(["install", "--prefer-offline"]);
@@ -863,12 +938,16 @@ async function readPreviewLogs(name: string, signal?: AbortSignal) {
   return normalizeRuntimeOutput(result.stdout || result.stderr);
 }
 
-async function publishedPort(name: string, signal?: AbortSignal) {
-  if (name === CONTAINER_NAME && cachedPublishedPort !== null) {
-    return cachedPublishedPort;
+async function publishedPort(
+  slot: ContainerSlot,
+  signal?: AbortSignal,
+  { readOnly = false } = {},
+) {
+  if (slot.cachedPublishedPort !== null) {
+    return slot.cachedPublishedPort;
   }
 
-  const result = await docker(["port", name, `${PREVIEW_PORT}/tcp`], {
+  const result = await docker(["port", slot.name, `${PREVIEW_PORT}/tcp`], {
     signal,
     timeoutMs: 30_000,
   });
@@ -876,13 +955,16 @@ async function publishedPort(name: string, signal?: AbortSignal) {
     throw dockerError("Reading project preview port", result);
   }
 
-  const match = result.stdout.trim().split("\n")[0]?.match(/:(\d+)$/);
+  const match = result.stdout
+    .trim()
+    .split("\n")[0]
+    ?.match(/:(\d+)$/);
   const port = match?.[1] ? Number(match[1]) : 0;
   if (!Number.isInteger(port) || port <= 0) {
     throw new Error("Docker did not report the project's preview port.");
   }
-  if (name === CONTAINER_NAME) {
-    cachedPublishedPort = port;
+  if (!readOnly) {
+    slot.cachedPublishedPort = port;
   }
   return port;
 }
@@ -906,30 +988,33 @@ async function previewResponds(
   }
 }
 
-async function previewListens(name: string, signal?: AbortSignal) {
+async function probePreview(name: string, signal?: AbortSignal) {
   // Probe inside Docker so the published-port proxy cannot report false readiness.
-  const result = await docker([
-    "exec", name, "node", "-e", `
-      const socket = require("node:net").connect({
-        host: "127.0.0.1", port: Number(process.argv[1]), timeout: 1_000,
-      });
-      socket.once("connect", () => socket.destroy());
-      socket.once("error", () => { process.exitCode = 1; });
-      socket.once("timeout", () => { process.exitCode = 1; socket.destroy(); });
-    `, String(PREVIEW_PORT),
-  ], { signal, timeoutMs: 5_000 });
-  return result.exitCode === 0;
+  const result = await execNode(
+    name,
+    SCRIPTS.previewProbe,
+    [
+      PREVIEW_PID_FILE,
+      String(PREVIEW_PORT),
+      PREVIEW_LOG_FILE,
+      String(COMMAND_OUTPUT_LIMIT),
+    ],
+    { signal, timeoutMs: 5_000, outputLimit: PREVIEW_PROBE_OUTPUT_LIMIT },
+  );
+  if (result.exitCode !== 0)
+    throw dockerError("Checking project preview", result);
+  return JSON.parse(result.stdout) as PreviewProbe;
 }
 
-async function waitForPreview(name: string, signal?: AbortSignal) {
-  const port = await publishedPort(name, signal);
+async function waitForPreview(slot: ContainerSlot, signal?: AbortSignal) {
+  const port = await publishedPort(slot, signal);
   const deadline = Date.now() + PREVIEW_READY_TIMEOUT_MS;
 
   while (Date.now() < deadline) {
     throwIfAborted(signal);
     if (await previewResponds(port, 12_000, signal)) return port;
-    if (!(await previewIsRunning(name, signal))) {
-      const logs = await readPreviewLogs(name, signal);
+    if (!(await previewIsRunning(slot.name, signal))) {
+      const logs = await readPreviewLogs(slot.name, signal);
       throw new Error(
         `Project preview exited during startup${logs ? `:\n${logs}` : ""}`,
       );
@@ -937,36 +1022,27 @@ async function waitForPreview(name: string, signal?: AbortSignal) {
     await delay(200, undefined, { signal });
   }
 
-  const logs = await readPreviewLogs(name, signal);
+  const logs = await readPreviewLogs(slot.name, signal);
   throw new Error(
     `Project preview did not become ready within ${PREVIEW_READY_TIMEOUT_MS / 1_000} seconds${logs ? `:\n${logs}` : ""}`,
   );
 }
 
-async function startPreview(name: string, signal?: AbortSignal) {
+async function startPreview(slot: ContainerSlot, signal?: AbortSignal) {
   throwIfAborted(signal);
-  await stopPreview(name);
+  await stopPreview(slot.name);
 
-  const nextBin = `${WORKSPACE_DIR}/node_modules/next/dist/bin/next`;
   const result = await docker(
     [
       "exec",
       "--detach",
       "--workdir",
       WORKSPACE_DIR,
-      name,
+      slot.name,
       "node",
       "-e",
       SCRIPTS.processRunner,
-      processSpec("node", [
-        nextBin,
-        "dev",
-        "--turbopack",
-        "--hostname",
-        "0.0.0.0",
-        "--port",
-        String(PREVIEW_PORT),
-      ]),
+      previewProcessSpec(WORKSPACE_DIR, PREVIEW_PORT),
       PREVIEW_PID_FILE,
       PREVIEW_LOG_FILE,
     ],
@@ -977,22 +1053,11 @@ async function startPreview(name: string, signal?: AbortSignal) {
   }
 
   try {
-    return await waitForPreview(name, signal);
+    return await waitForPreview(slot, signal);
   } catch (error) {
-    await stopPreview(name).catch(() => undefined);
+    await stopPreview(slot.name).catch(() => undefined);
     throw error;
   }
-}
-
-function idleRuntimeState(): RuntimeState {
-  return {
-    status: "idle",
-    previewUrl: null,
-    revisionId: null,
-    logs: [],
-    diagnostics: [],
-    error: null,
-  };
 }
 
 function buildRuntimeState(
@@ -1005,7 +1070,8 @@ function buildRuntimeState(
     status,
     // Next dev accepts *.localhost for its browser transport. Keep preview
     // cookies on a separate host from Bloom's own localhost session.
-    previewUrl: status === "ready" ? `http://bloom-preview.localhost:${port}` : null,
+    previewUrl:
+      status === "ready" ? `http://bloom-preview.localhost:${port}` : null,
     revisionId,
     logs: logs ? [logs] : [],
     diagnostics: diagnosticsFromOutput(logs),
@@ -1015,55 +1081,73 @@ function buildRuntimeState(
 
 class LocalContainerRuntime {
   async ensure(workspace: RuntimeWorkspace, signal?: AbortSignal) {
-    return withRuntimeLock(async () => {
-      const { switchedProject } = await ensureProjectContainer(
-        workspace.projectId,
-        signal,
-      );
-      const { previewNeedsStart } = await syncWorkspaceAndDeps(
-        CONTAINER_NAME,
-        workspace,
-        switchedProject,
-        signal,
-      );
-      const port = previewNeedsStart || fontDownloadFailed(await readPreviewLogs(CONTAINER_NAME, signal))
-        ? await startPreview(CONTAINER_NAME, signal)
-        : await waitForPreview(CONTAINER_NAME, signal);
-      const logs = await readPreviewLogs(CONTAINER_NAME, signal);
+    const slot = getSlotForProject(workspace.projectId);
+    return withSlotLock(
+      slot,
+      async () => {
+        await ensureProjectContainer(slot, workspace.projectId, signal);
+        const { previewNeedsStart } = await syncWorkspaceAndDeps(
+          slot.name,
+          workspace,
+          signal,
+        );
+        const port =
+          previewNeedsStart ||
+          fontDownloadFailed(await readPreviewLogs(slot.name, signal))
+            ? await startPreview(slot, signal)
+            : await waitForPreview(slot, signal);
+        const logs = await readPreviewLogs(slot.name, signal);
 
-      return buildRuntimeState("ready", port, workspace.revisionId, logs);
-    }, signal);
+        return buildRuntimeState("ready", port, workspace.revisionId, logs);
+      },
+      signal,
+    );
   }
 
-  async snapshot(projectId: string, signal?: AbortSignal, mode?: SnapshotMode, filter?: SnapshotFilter) {
-    return withRuntimeLock(async () => {
-      const active = await inspectContainer(CONTAINER_NAME, signal);
-      if (
-        !active.exists ||
-        !active.running ||
-        active.projectId !== projectId
-      ) {
-        throw new Error("Project runtime is not prepared");
-      }
-      return readContainerSourceSnapshot(CONTAINER_NAME, signal, mode, filter);
-    }, signal);
+  async snapshot(
+    projectId: string,
+    signal?: AbortSignal,
+    mode?: SnapshotMode,
+    filter?: SnapshotFilter,
+  ) {
+    const slot = getSlotForProject(projectId);
+    return withSlotLock(
+      slot,
+      async () => {
+        const active = await inspectContainer(slot, signal);
+        if (
+          !active.exists ||
+          !active.running ||
+          active.projectId !== projectId
+        ) {
+          throw new Error("Project runtime is not prepared");
+        }
+        return readContainerSourceSnapshot(slot.name, signal, mode, filter);
+      },
+      signal,
+    );
   }
 
-  async search(projectId: string, paths: string[], input: CodeSearchInput, signal?: AbortSignal) {
-    return withRuntimeLock(async () => {
-      const active = await inspectContainer(CONTAINER_NAME, signal);
-      if (!active.running || active.projectId !== projectId) {
-        throw new Error("Project runtime is not prepared");
-      }
-      const output = await executeSourceReader(CONTAINER_NAME, signal, "search", {
-        paths, search: input,
-      });
-      return JSON.parse(output) as {
-        matches: Array<{ path: string; line: number; column: number; preview: string }>;
-        searchedFiles: number;
-        truncated: boolean;
-      };
-    }, signal);
+  async search(
+    projectId: string,
+    input: CodeSearchInput,
+    signal?: AbortSignal,
+  ) {
+    const slot = getSlotForProject(projectId);
+    return withSlotLock(
+      slot,
+      async () => {
+        const active = await inspectContainer(slot, signal);
+        if (!active.running || active.projectId !== projectId) {
+          throw new Error("Project runtime is not prepared");
+        }
+        const output = await executeSourceReader(slot.name, signal, "search", {
+          search: input,
+        });
+        return parseWorkspaceSearch(output);
+      },
+      signal,
+    );
   }
 
   async patchSource(
@@ -1072,114 +1156,141 @@ class LocalContainerRuntime {
     deletedPaths: string[],
     signal?: AbortSignal,
   ) {
-    return withRuntimeLock(async () => {
-      const active = await inspectContainer(CONTAINER_NAME, signal);
-      if (!active.running || active.projectId !== projectId) {
-        throw new Error("Project runtime is not prepared");
-      }
-      const { previewNeedsStart } = await syncWorkspaceAndDeps(
-        CONTAINER_NAME, { projectId, revisionId: null, files }, false, signal, deletedPaths,
-      );
-      if (previewNeedsStart) await startPreview(CONTAINER_NAME, signal);
-    }, signal);
+    const slot = getSlotForProject(projectId);
+    return withSlotLock(
+      slot,
+      async () => {
+        const active = await inspectContainer(slot, signal);
+        if (!active.running || active.projectId !== projectId) {
+          throw new Error("Project runtime is not prepared");
+        }
+        const { previewNeedsStart } = await syncWorkspaceAndDeps(
+          slot.name,
+          { projectId, revisionId: null, files },
+          signal,
+          deletedPaths,
+        );
+        if (previewNeedsStart) await startPreview(slot, signal);
+      },
+      signal,
+    );
   }
 
   async runCommand(
     projectId: string,
     input: RuntimeCommandInput,
     signal?: AbortSignal,
+    { trackChanges = true }: RuntimeCommandOptions = {},
   ) {
-    return withRuntimeLock(async () => {
-      const active = await inspectContainer(CONTAINER_NAME, signal);
-      if (!active.running || active.projectId !== projectId) {
-        throw new Error("Project runtime is not prepared");
-      }
-      const startedAt = Date.now();
-      const before = await readContainerSourceSnapshot(
-        CONTAINER_NAME,
-        signal,
-        "digest",
-      );
-      const command =
-        input.executable === "pnpm"
-          ? pnpmCommand(input.args)
-          : { executable: input.executable, args: input.args };
+    const slot = getSlotForProject(projectId);
+    return withSlotLock(
+      slot,
+      async () => {
+        const active = await inspectContainer(slot, signal);
+        if (!active.running || active.projectId !== projectId) {
+          throw new Error("Project runtime is not prepared");
+        }
+        const startedAt = Date.now();
+        const before = trackChanges
+          ? await readContainerSourceSnapshot(slot.name, signal, "digest")
+          : null;
+        const command =
+          input.executable === "pnpm"
+            ? pnpmCommand(input.args)
+            : { executable: input.executable, args: input.args };
 
-      const result = await containerCommand(
-        CONTAINER_NAME,
-        [command.executable, ...command.args],
-        signal,
-        input.timeoutMs,
-        input.cwd === "." ? WORKSPACE_DIR : `${WORKSPACE_DIR}/${input.cwd}`,
-      );
+        const result = await containerCommand(
+          slot.name,
+          [command.executable, ...command.args],
+          signal,
+          input.timeoutMs,
+          input.cwd === "." ? WORKSPACE_DIR : `${WORKSPACE_DIR}/${input.cwd}`,
+        );
 
-      const after = await readContainerSourceSnapshot(
-        CONTAINER_NAME,
-        signal,
-        "digest",
-      );
+        const changes = before
+          ? changedFiles(
+              before,
+              await readContainerSourceSnapshot(slot.name, signal, "digest"),
+            )
+          : [];
 
-      if (
-        result.exitCode === 0 &&
-        input.executable === "pnpm" &&
-        input.args.some((arg) => ["install", "add", "i"].includes(arg))
-      ) {
-        await writeDependencyMarker(CONTAINER_NAME, signal);
-      }
+        if (
+          result.exitCode === 0 &&
+          input.executable === "pnpm" &&
+          input.args.some((arg) => ["install", "add", "i"].includes(arg))
+        ) {
+          await writeDependencyMarker(slot.name, signal);
+        }
 
-      if (!(await previewIsRunning(CONTAINER_NAME, signal))) {
-        await startPreview(CONTAINER_NAME).catch(() => undefined);
-      }
+        if (!(await previewIsRunning(slot.name, signal))) {
+          await startPreview(slot, signal).catch(() => undefined);
+        }
 
-      return {
-        exitCode: result.exitCode,
-        stdout: normalizeRuntimeOutput(result.stdout),
-        stderr: normalizeRuntimeOutput(result.stderr),
-        durationMs: Date.now() - startedAt,
-        timedOut: result.timedOut,
-        outputTruncated: result.outputTruncated,
-        changedFiles: changedFiles(before, after),
-      };
-    }, signal);
+        return {
+          exitCode: result.exitCode,
+          stdout: normalizeRuntimeOutput(result.stdout),
+          stderr: normalizeRuntimeOutput(result.stderr),
+          durationMs: Date.now() - startedAt,
+          timedOut: result.timedOut,
+          outputTruncated: result.outputTruncated,
+          changedFiles: changes,
+        };
+      },
+      signal,
+    );
   }
 
   async restartPreview(projectId: string, signal?: AbortSignal) {
-    return withRuntimeLock(async () => {
-      const active = await inspectContainer(CONTAINER_NAME, signal);
-      if (!active.exists || active.projectId !== projectId) {
-        throw new Error("Project runtime is not prepared");
-      }
-      if (!active.running) {
-        await startContainer(CONTAINER_NAME, signal);
-      }
+    const slot = getSlotForProject(projectId);
+    return withSlotLock(
+      slot,
+      async () => {
+        const active = await inspectContainer(slot, signal);
+        if (!active.exists || active.projectId !== projectId) {
+          throw new Error("Project runtime is not prepared");
+        }
+        if (!active.running) {
+          await startContainer(slot, signal);
+        }
 
-      const port = await startPreview(CONTAINER_NAME, signal);
-      const logs = await readPreviewLogs(CONTAINER_NAME, signal);
+        const port = await startPreview(slot, signal);
+        const logs = await readPreviewLogs(slot.name, signal);
 
-      return buildRuntimeState("ready", port, null, logs);
-    }, signal);
+        return buildRuntimeState("ready", port, null, logs);
+      },
+      signal,
+    );
   }
 
-  async getState(projectId: string, signal?: AbortSignal, includeLogs = true): Promise<RuntimeState> {
-    const info = await inspectContainer(CONTAINER_NAME, signal);
+  async getState(
+    projectId: string,
+    signal?: AbortSignal,
+    includeLogs = true,
+  ): Promise<RuntimeState> {
+    const slot = getSlotForProject(projectId);
+    const info = await inspectContainer(slot, signal, { readOnly: true });
     if (!info.exists || !info.running || info.projectId !== projectId) {
-      return idleRuntimeState();
+      return emptyRuntimeState();
     }
 
-    const [port, output] = await Promise.all([
-      publishedPort(CONTAINER_NAME, signal),
-      readPreviewLogs(CONTAINER_NAME, signal),
+    const [port, preview] = await Promise.all([
+      publishedPort(slot, signal, { readOnly: true }),
+      probePreview(slot.name, signal),
     ]);
+    const output = normalizeRuntimeOutput(preview.logs);
     const logs = includeLogs ? output : "";
 
-    if (await previewListens(CONTAINER_NAME, signal)) {
-      if (!fontDownloadFailed(output)) return buildRuntimeState("ready", port, null, logs);
+    if (preview.listening) {
+      if (!fontDownloadFailed(output)) {
+        return buildRuntimeState("ready", port, null, logs);
+      }
       return {
         ...buildRuntimeState("error", port, null, logs),
-        error: "The preview could not download its Google fonts. Restart it to continue.",
+        error:
+          "The preview could not download its Google fonts. Restart it to continue.",
       };
     }
-    if (await previewIsRunning(CONTAINER_NAME, signal)) {
+    if (preview.running) {
       return buildRuntimeState("starting", port, null, logs);
     }
     return {
