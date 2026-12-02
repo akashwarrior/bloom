@@ -1,5 +1,6 @@
 import "server-only";
 
+import type { Prisma } from "@/generated/prisma/client";
 import prisma from "@/lib/prisma";
 
 const heartbeatMs = 5_000;
@@ -7,6 +8,10 @@ const leaseMs = 90_000;
 
 export function nextChatRunLease() {
   return new Date(Date.now() + leaseMs);
+}
+
+export function activeChatRunFilter() {
+  return { status: "RUNNING" as const, leaseExpiresAt: { gt: new Date() } };
 }
 
 type ActiveRun = {
@@ -38,7 +43,7 @@ export function registerChatRun(projectId: string) {
         try {
           const nextExpiry = nextChatRunLease();
           const [active] = await prisma.chatRun.updateManyAndReturn({
-            where: { id: runId, status: "RUNNING", leaseExpiresAt: { gt: new Date() } },
+            where: { id: runId, ...activeChatRunFilter() },
             data: { leaseExpiresAt: nextExpiry },
             select: { stopRequestedAt: true },
           });
@@ -70,6 +75,20 @@ export function registerChatRun(projectId: string) {
   };
 }
 
+function settleRuns(where: Prisma.ChatRunWhereInput, error: string) {
+  const finished = { leaseExpiresAt: null, finishedAt: new Date() };
+  return prisma.$transaction([
+    prisma.chatRun.updateMany({
+      where: { ...where, stopRequestedAt: { not: null } },
+      data: { ...finished, status: "STOPPED", error: "You stopped this run." },
+    }),
+    prisma.chatRun.updateMany({
+      where,
+      data: { ...finished, status: "FAILED", error },
+    }),
+  ]);
+}
+
 export async function recoverInterruptedRun(projectId: string) {
   const now = new Date();
   const where = {
@@ -77,40 +96,34 @@ export async function recoverInterruptedRun(projectId: string) {
     status: "RUNNING" as const,
     OR: [
       { leaseExpiresAt: { lte: now } },
-      { leaseExpiresAt: null, createdAt: { lte: new Date(now.getTime() - leaseMs) } },
+      {
+        leaseExpiresAt: null,
+        createdAt: { lte: new Date(now.getTime() - leaseMs) },
+      },
     ],
   };
-  await prisma.$transaction([
-    prisma.chatRun.updateMany({
-      where: { ...where, stopRequestedAt: { not: null } },
-      data: { status: "STOPPED", leaseExpiresAt: null, finishedAt: new Date(), error: "You stopped this run." },
-    }),
-    prisma.chatRun.updateMany({
-      where,
-      data: { status: "FAILED", leaseExpiresAt: null, finishedAt: new Date(), error: "The run was interrupted. You can retry." },
-    }),
-  ]);
+  await settleRuns(where, "The run was interrupted. You can retry.");
 }
 
 export function getActiveChatRunId(projectId: string) {
   return prisma.chatRun.findFirst({
-    where: { projectId, status: "RUNNING", leaseExpiresAt: { gt: new Date() } },
+    where: { projectId, ...activeChatRunFilter() },
     select: { id: true },
   });
 }
 
-export async function settleFailedRun(runId: string, error: string, cleanup?: () => Promise<unknown>) {
-  const where = { id: runId, status: "RUNNING" as const, leaseExpiresAt: { gt: new Date() } };
-  if (!(await prisma.chatRun.findFirst({ where, select: { id: true } }))) return;
-  if (cleanup) await cleanup().catch(console.error);
-  await prisma.$transaction([
-    prisma.chatRun.updateMany({
-      where: { ...where, stopRequestedAt: { not: null } },
-      data: { status: "STOPPED", leaseExpiresAt: null, finishedAt: new Date(), error: "You stopped this run." },
-    }),
-    prisma.chatRun.updateMany({
-      where,
-      data: { status: "FAILED", leaseExpiresAt: null, finishedAt: new Date(), error },
-    }),
-  ]);
+export async function settleFailedRun(
+  runId: string,
+  error: string,
+  cleanup?: () => Promise<unknown>,
+) {
+  if (cleanup) {
+    const run = await prisma.chatRun.findFirst({
+      where: { id: runId, ...activeChatRunFilter() },
+      select: { id: true },
+    });
+    if (!run) return;
+    await cleanup().catch(console.error);
+  }
+  await settleRuns({ id: runId, ...activeChatRunFilter() }, error);
 }

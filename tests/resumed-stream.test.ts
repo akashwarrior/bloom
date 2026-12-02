@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { observeResumedStream } from "../lib/project-chat/resumed-stream.ts";
+import { observeResumedStream } from "../lib/project-chat/streams.server.ts";
 
 test("a Redis disconnect errors an open replay and cancels its subscription", async () => {
   const redis = new AbortController();
@@ -13,7 +13,10 @@ test("a Redis disconnect errors an open replay and cancels its subscription", as
       canceled = true;
     },
   });
-  const stream = await observeResumedStream(Promise.resolve(source), redis.signal);
+  const stream = await observeResumedStream(
+    Promise.resolve(source),
+    redis.signal,
+  );
   assert.ok(stream);
   const reader = stream.getReader();
   assert.deepEqual(await reader.read(), { value: "replayed", done: false });
@@ -36,23 +39,31 @@ test("a disconnect while opening a replay cancels a subscription that arrives la
   await canceled.promise;
 });
 
-test("a replay closes when its producer's shared lease stays inactive", { timeout: 1_000 }, async () => {
-  const signal = new AbortController().signal;
-  let canceled = false;
-  let checks = 0;
-  const source = new ReadableStream<string>({
-    start(controller) { controller.enqueue("replayed"); },
-    cancel() { canceled = true; },
-  });
-  const activity = [true, false, true, false, false];
-  const stream = await observeResumedStream(Promise.resolve(source), signal, {
-    intervalMs: 5,
-    isActive: async () => activity[checks++] ?? false,
-  });
-  assert.ok(stream);
-  const reader = stream.getReader();
-  assert.deepEqual(await reader.read(), { value: "replayed", done: false });
-  assert.deepEqual(await reader.read(), { value: undefined, done: true });
-  assert.equal(checks, activity.length);
-  assert.equal(canceled, true);
-});
+test(
+  "a replay closes when its producer's shared lease stays inactive",
+  { timeout: 1_000 },
+  async () => {
+    const signal = new AbortController().signal;
+    let canceled = false;
+    let checks = 0;
+    const source = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue("replayed");
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const activity = [true, false, true, false, false];
+    const stream = await observeResumedStream(Promise.resolve(source), signal, {
+      intervalMs: 5,
+      isActive: async () => activity[checks++] ?? false,
+    });
+    assert.ok(stream);
+    const reader = stream.getReader();
+    assert.deepEqual(await reader.read(), { value: "replayed", done: false });
+    assert.deepEqual(await reader.read(), { value: undefined, done: true });
+    assert.equal(checks, activity.length);
+    assert.equal(canceled, true);
+  },
+);
