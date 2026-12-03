@@ -2,7 +2,7 @@ import { tool } from "ai";
 import { z } from "zod";
 
 import type { ToolParams } from "@/ai/tools";
-import { scrapeRenderedPage } from "@/lib/runtime/web-scrape.server";
+import { scrapeRenderedPage } from "@/lib/runtime/render-page.server";
 import { toolError, toolFailure, toolOutputSchema } from "@/ai/tools/schemas";
 import {
   resolveGeneratedImageForModel,

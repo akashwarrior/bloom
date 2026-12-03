@@ -5,7 +5,7 @@ import {
   browserDiagnosticKey,
   compactDiagnosticMessage,
   sanitizeDiagnosticUrl,
-} from "../lib/runtime/browser-diagnostics.ts";
+} from "../lib/runtime/web-scrape.server.ts";
 
 test("browser diagnostics retain useful detail without credentials or query secrets", () => {
   assert.equal(

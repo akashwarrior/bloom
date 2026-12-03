@@ -1,35 +1,139 @@
 import "server-only";
 
 import { access } from "node:fs/promises";
-import type {
-  Browser,
-  ConsoleMessage,
-  HTTPRequest,
-  HTTPResponse,
-  Page,
-} from "puppeteer-core";
-import { launch } from "puppeteer-core";
-import { usesVercelSandbox } from "./provider";
+import { lookup } from "node:dns/promises";
+import { BlockList, isIP } from "node:net";
+import type { Browser, Page, Viewport } from "puppeteer-core";
+import { launch, Locator } from "puppeteer-core";
+import { usesVercelSandbox } from "./provider.ts";
 
 import {
-  browserDiagnosticKey,
-  compactDiagnosticMessage,
-  sanitizeDiagnosticUrl,
-  type BrowserDiagnostic,
-} from "@/lib/runtime/browser-diagnostics";
-import { resolveFullPageBounds } from "@/lib/runtime/full-page-height";
-import { ensureProjectPreview } from "@/lib/runtime/runtime-service.server";
-import { pageSelector } from "@/lib/runtime/page-selector";
-import { selectScreenshots } from "@/lib/runtime/screenshot-selection";
+  routeFileFor,
+  staticRoutePaths,
+  visibleSourceNames,
+} from "@/lib/runtime/site-routes";
+import {
+  captureFullPage,
+  captureViewportScreenshot,
+  traversePage,
+  waitForViewportReady,
+  type CapturedDesign,
+  type Screenshot,
+} from "./page-capture.ts";
+
+type BrowserDiagnostic = {
+  kind: "console" | "runtime" | "request-failed" | "http";
+  severity: "error";
+  message: string;
+  url?: string;
+  status?: number;
+};
+
+export function compactDiagnosticMessage(value: string, limit = 800) {
+  return value.replace(/\s+/g, " ").trim().slice(0, limit);
+}
+
+export function sanitizeDiagnosticUrl(value: string) {
+  try {
+    const url = new URL(value);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString().slice(0, 500);
+  } catch {
+    return value.split(/[?#]/, 1)[0]!.slice(0, 500);
+  }
+}
+
+export function browserDiagnosticKey(diagnostic: BrowserDiagnostic) {
+  return [
+    diagnostic.kind,
+    diagnostic.status ?? "",
+    diagnostic.url ?? "",
+    diagnostic.message,
+  ].join(":");
+}
+
+const SELECTOR_TAG =
+  "a|article|aside|button|dialog|div|fieldset|footer|form|h[1-6]|header|img|input|label|li|main|nav|ol|option|p|section|select|span|summary|table|tbody|td|textarea|th|tr|ul";
+/** One compound selector without its attribute tests and pseudo arguments: `label`, `.plan`, `#email`, `input:checked`, or a combinator. */
+const SELECTOR_COMPOUND = new RegExp(
+  `^(?:[>+~,*]|(?:${SELECTOR_TAG})(?:[#.][\\w-]+|::?[\\w-]+)*|(?:[#.][\\w-]+|::?[\\w-]+)+)$`,
+);
+
+/**
+ * The selector to hand to the browser. A control is often named by what it
+ * says ("Open account", "9:30 AM", "You are on the list") instead of by a CSS
+ * selector; that is matched as visible text rather than failing as an invalid
+ * selector or an unknown tag.
+ */
+export function pageSelector(value: string) {
+  const selector = value.trim();
+  let bare = selector.replace(/\[[^\]]*\]/g, " ");
+  for (let previous = ""; previous !== bare;) {
+    previous = bare;
+    bare = bare.replace(/\([^()]*\)/g, " ");
+  }
+  const parts = bare.split(/\s+/).filter(Boolean);
+  const css =
+    parts.length > 0
+      ? parts.every((part) => SELECTOR_COMPOUND.test(part))
+      : selector.startsWith("[");
+  return css ? selector : `::-p-text(${selector.replace(/[\\()]/g, "\\$&")})`;
+}
+
+export function selectScreenshots<T extends { bytes: Uint8Array }>(
+  screenshots: readonly T[],
+  maxScreenshots: number,
+): T[] {
+  if (maxScreenshots <= 0 || screenshots.length === 0) {
+    return [];
+  }
+
+  const unique: T[] = [];
+
+  for (const screenshot of screenshots) {
+    const duplicateIndex = unique.findIndex((candidate) => {
+      if (candidate.bytes.byteLength !== screenshot.bytes.byteLength) {
+        return false;
+      }
+
+      for (let i = 0; i < screenshot.bytes.byteLength; i++) {
+        if (candidate.bytes[i] !== screenshot.bytes[i]) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+
+    if (duplicateIndex >= 0) {
+      // Keep the later capture: it carries the lower scroll position, which is
+      // what capture-coverage checks need even when the pixels are identical.
+      unique.splice(duplicateIndex, 1);
+    }
+    unique.push(screenshot);
+  }
+
+  if (unique.length <= maxScreenshots) {
+    return unique;
+  }
+
+  if (maxScreenshots === 1) {
+    return [unique[0]];
+  }
+
+  const lastIndex = unique.length - 1;
+
+  return Array.from({ length: maxScreenshots }, (_, i) => {
+    const index = Math.round((i * lastIndex) / (maxScreenshots - 1));
+    return unique[index];
+  });
+}
 
 const MAX_DIAGNOSTICS = 10;
-const MAX_SCROLL_POSITIONS = 20;
 const MAX_SCREENSHOTS = 16;
-const IMAGE_QUALITY = 85;
-const MAX_FULL_PAGE_VIEWPORTS = 12;
-const MAX_FONTS = 10;
-const MAX_COLORS = 24;
-const SCROLL_STEP_RATIO = 0.9;
 const INITIAL_NETWORK_IDLE_MS = 750;
 const EXPLICIT_URL_SCHEME = /^([a-z][a-z\d+.-]*):\/\//i;
 
@@ -52,6 +156,13 @@ type ResolvedTarget = {
   previewOrigin: string | null;
 };
 
+export type ScrapeAction = {
+  selector: string;
+  fill: string | null;
+  gesture?: "hover" | "drag" | null;
+  dragBy?: { x: number; y: number } | null;
+};
+
 type ScrapeOptions = {
   projectId: string;
   signal: AbortSignal;
@@ -59,42 +170,28 @@ type ScrapeOptions = {
   url: string;
   theme: Theme;
   viewport: ViewportName;
-  /** Scroll and screenshot every viewport instead of one full-page capture, for scroll-animated pages. */
+  /** Capture individual viewports to inspect content revealed while scrolling. */
   deep?: boolean;
-  actions?: Array<{ selector: string; fill: string | null }>;
-  expectVisible?: string | null;
+  /** Include the opening and first scroll alongside the builder's project overview. */
+  inspectOpening?: boolean;
+  actions?: ScrapeAction[];
 };
 
-type Screenshot = {
-  name: string;
-  mimeType: "image/webp";
-  bytes: Uint8Array;
-};
-
-type PendingScreenshot = Omit<Screenshot, "name"> & {
-  scrollY: number;
-};
-
-type CapturedDesign = {
-  fonts: string[];
-  colors: string[];
-};
-
-type RenderedPageScrape = {
+export type RenderedPageScrape = {
   targetKind: TargetKind;
 
   url: string;
   status: number;
 
-  /** Frames from a deep capture or the result of a preview interaction. */
+  /** Viewport frames from the page or the result of a preview interaction. */
   screenshots: Screenshot[];
   /** One top-to-bottom capture of the page; null for deep captures. */
   fullPage: Screenshot | null;
   design: CapturedDesign | null;
 
   diagnostics: BrowserDiagnostic[] | null;
-  placeholderLinks?: string[];
-  previewText?: string;
+  brokenImages?: string[];
+  horizontalOverflowPx?: number;
   /** Why an interaction stopped early; the screenshot then shows the page at that moment. */
   interactionError?: string;
   blocked: boolean;
@@ -108,12 +205,6 @@ function delay(milliseconds: number) {
   return new Promise<void>((resolve) => {
     setTimeout(resolve, milliseconds);
   });
-}
-
-function throwIfAborted(signal: AbortSignal) {
-  if (signal.aborted) {
-    throw signal.reason ?? new Error("Page inspection cancelled");
-  }
 }
 
 function sanitizedUrl(value: string) {
@@ -140,38 +231,33 @@ function isLocalHostname(hostname: string) {
   );
 }
 
-function viewportSettings(viewport: ViewportName) {
-  switch (viewport) {
-    case "mobile":
-      return {
-        width: 390,
-        height: 844,
-        deviceScaleFactor: 1,
-        isMobile: true,
-        hasTouch: true,
-      };
-
-    case "tablet":
-      return {
-        width: 768,
-        height: 1_024,
-        deviceScaleFactor: 1,
-        isMobile: true,
-        hasTouch: true,
-      };
-
-    case "desktop":
-      return {
-        width: 1_920,
-        height: 1_080,
-        deviceScaleFactor: 1,
-        isMobile: false,
-        hasTouch: false,
-      };
-  }
-}
+const viewports: Record<ViewportName, Viewport> = {
+  mobile: {
+    width: 390,
+    height: 844,
+    deviceScaleFactor: 1,
+    isMobile: true,
+    hasTouch: true,
+  },
+  tablet: {
+    width: 768,
+    height: 1_024,
+    deviceScaleFactor: 1,
+    isMobile: true,
+    hasTouch: true,
+  },
+  desktop: {
+    width: 1_440,
+    height: 900,
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+  },
+};
 
 async function getPreviewOrigin(projectId: string, signal: AbortSignal) {
+  const { ensureProjectPreview } =
+    await import("@/lib/runtime/runtime-service.server");
   const runtime = await ensureProjectPreview(projectId, signal);
 
   if (!runtime.previewUrl) {
@@ -179,10 +265,6 @@ async function getPreviewOrigin(projectId: string, signal: AbortSignal) {
   }
 
   return new URL(runtime.previewUrl).origin;
-}
-
-function isPreviewScrapeTarget(input: string) {
-  return input.trim().startsWith("/");
 }
 
 function parsePublicScrapeUrl(input: string) {
@@ -214,19 +296,18 @@ function parsePublicScrapeUrl(input: string) {
   return url;
 }
 
-async function resolveTarget(options: ScrapeOptions): Promise<ResolvedTarget> {
-  const requestedUrl = options.url.trim();
+async function resolveTarget(
+  url: string,
+  previewOriginFor: () => Promise<string>,
+): Promise<ResolvedTarget> {
+  const requestedUrl = url.trim();
 
   if (!requestedUrl) {
     throw new Error("Target URL is required");
   }
 
-  if (isPreviewScrapeTarget(requestedUrl)) {
-    const previewOrigin = await getPreviewOrigin(
-      options.projectId,
-      options.signal,
-    );
-
+  if (requestedUrl.startsWith("/")) {
+    const previewOrigin = await previewOriginFor();
     const destination = new URL(requestedUrl, previewOrigin);
 
     if (destination.origin !== previewOrigin) {
@@ -247,15 +328,7 @@ async function resolveTarget(options: ScrapeOptions): Promise<ResolvedTarget> {
   };
 }
 
-function requestAlreadyHandled(request: HTTPRequest) {
-  return request.isInterceptResolutionHandled();
-}
-
-function attachDiagnostics(page: Page, target: ResolvedTarget) {
-  if (target.targetKind !== "preview") {
-    return null;
-  }
-
+function attachDiagnostics(page: Page) {
   const diagnostics: BrowserDiagnostic[] = [];
   const seen = new Set<string>();
 
@@ -269,7 +342,7 @@ function attachDiagnostics(page: Page, target: ResolvedTarget) {
     diagnostics.push(diagnostic);
   };
 
-  page.on("console", (message: ConsoleMessage) => {
+  page.on("console", (message) => {
     if (message.type() === "error") {
       add({
         kind: "console",
@@ -294,7 +367,7 @@ function attachDiagnostics(page: Page, target: ResolvedTarget) {
     });
   });
 
-  page.on("requestfailed", (request: HTTPRequest) => {
+  page.on("requestfailed", (request) => {
     if (request.failure()?.errorText === "net::ERR_BLOCKED_BY_CLIENT") {
       return;
     }
@@ -309,7 +382,7 @@ function attachDiagnostics(page: Page, target: ResolvedTarget) {
     });
   });
 
-  page.on("response", (response: HTTPResponse) => {
+  page.on("response", (response) => {
     if (response.status() >= 400) {
       add({
         kind: "http",
@@ -326,74 +399,75 @@ function attachDiagnostics(page: Page, target: ResolvedTarget) {
   return diagnostics;
 }
 
-async function configurePage(
+async function withPage<T>(
   browser: Browser,
-  page: Page,
-  target: ResolvedTarget,
-  options: ScrapeOptions,
+  signal: AbortSignal,
+  {
+    viewport,
+    theme = "light",
+    previewOrigin,
+    interactive,
+  }: {
+    viewport: Viewport;
+    theme?: Theme;
+    previewOrigin?: string | null;
+    interactive?: boolean;
+  },
+  run: (page: Page) => Promise<T>,
 ) {
-  await page.setViewport(viewportSettings(options.viewport));
+  signal.throwIfAborted();
+  const context = await browser.createBrowserContext();
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= context.close().catch(() => undefined));
+  const handleAbort = () => void close();
+  signal.addEventListener("abort", handleAbort, { once: true });
 
-  // Motion stays on, as a visitor has it. A capture taken with reduced motion skips entrance
-  // animations, so content one of them leaves invisible would look fine here and be missing for real.
-  await page.emulateMediaFeatures([
-    {
-      name: "prefers-color-scheme",
-      value: options.theme,
-    },
-  ]);
+  try {
+    signal.throwIfAborted();
+    const page = await context.newPage();
+    await page.setViewport(viewport);
+    await page.emulateMediaFeatures([
+      { name: "prefers-color-scheme", value: theme },
+    ]);
+    await page.setExtraHTTPHeaders({ "accept-language": "en-US,en;q=0.9" });
+    const userAgent = await browser.userAgent();
+    await page.setUserAgent(userAgent.replace("HeadlessChrome", "Chrome"));
 
-  await page.setExtraHTTPHeaders({
-    "accept-language": "en-US,en;q=0.9",
-  });
-
-  const userAgent = await browser.userAgent();
-
-  await page.setUserAgent(userAgent.replace("HeadlessChrome", "Chrome"));
-
-  if (target.targetKind !== "preview" || !target.previewOrigin) {
-    return;
+    if (previewOrigin) {
+      await page.setRequestInterception(true);
+      page.on("request", (request) => {
+        if (request.isInterceptResolutionHandled()) return;
+        const topLevelNavigation =
+          request.isNavigationRequest() && request.frame() === page.mainFrame();
+        const interactionWrite =
+          interactive && !["GET", "HEAD", "OPTIONS"].includes(request.method());
+        let allowed = true;
+        if (topLevelNavigation || interactionWrite) {
+          try {
+            const url = new URL(request.url());
+            allowed = url.origin === previewOrigin || url.protocol === "about:";
+          } catch {
+            allowed = false;
+          }
+        }
+        const operation = allowed
+          ? request.continue()
+          : request.abort("blockedbyclient");
+        void operation.catch(() => undefined);
+      });
+    }
+    return await run(page);
+  } finally {
+    signal.removeEventListener("abort", handleAbort);
+    await close();
   }
-
-  await page.setRequestInterception(true);
-
-  page.on("request", (request: HTTPRequest) => {
-    if (requestAlreadyHandled(request)) {
-      return;
-    }
-
-    const isTopLevelNavigation =
-      request.isNavigationRequest() && request.frame() === page.mainFrame();
-
-    let allowed = true;
-
-    const interactionWrite =
-      options.actions?.length &&
-      !["GET", "HEAD", "OPTIONS"].includes(request.method());
-    if (isTopLevelNavigation || interactionWrite) {
-      try {
-        const url = new URL(request.url());
-
-        allowed =
-          url.origin === target.previewOrigin || url.protocol === "about:";
-      } catch {
-        allowed = false;
-      }
-    }
-
-    const operation = allowed
-      ? request.continue()
-      : request.abort("blockedbyclient");
-
-    void operation.catch(() => undefined);
-  });
 }
 
 async function navigate(page: Page, destination: URL, signal: AbortSignal) {
   let lastError: unknown;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    throwIfAborted(signal);
+    signal.throwIfAborted();
 
     try {
       return await page.goto(destination.toString(), {
@@ -427,675 +501,129 @@ async function waitForDocumentReady(page: Page, timeout = 10_000) {
 }
 
 async function dismissPageObstructions(page: Page) {
-  await page.evaluate(
-    ({ consentTextSource, consentActionSource }) => {
-      const consentTextPattern = new RegExp(consentTextSource, "i");
-      const consentActionPattern = new RegExp(consentActionSource, "i");
+  for (const firstPass of [true, false]) {
+    await page.evaluate(
+      ({ firstPass, consentTextSource, consentActionSource }) => {
+        const consentText = new RegExp(consentTextSource, "i");
+        const consentAction = new RegExp(consentActionSource, "i");
+        const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+        const elements = document.querySelectorAll<HTMLElement>("body *");
+        const dialogSelector =
+          '[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+        const dialogs = firstPass
+          ? document.querySelectorAll<HTMLElement>(
+              [
+                dialogSelector,
+                '[id*="cookie" i], [class*="cookie" i]',
+                '[id*="consent" i], [class*="consent" i]',
+                '[id*="privacy" i], [class*="privacy" i]',
+              ].join(", "),
+            )
+          : [];
+        const candidates = new Set([...dialogs, ...elements]);
 
-      const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
-
-      const isVisible = (element: HTMLElement) => {
-        const rect = element.getBoundingClientRect();
-        const style = getComputedStyle(element);
-
-        return (
-          rect.width > 0 &&
-          rect.height > 0 &&
-          style.display !== "none" &&
-          style.visibility !== "hidden"
-        );
-      };
-
-      const looksLikeConsentContainer = (element: HTMLElement) => {
-        if (!isVisible(element)) {
-          return false;
-        }
-
-        const text = normalize(element.innerText?.slice(0, 2_000) ?? "");
-
-        const identity = [
-          element.id,
-          element.className,
-          element.getAttribute("aria-label") ?? "",
-          element.getAttribute("data-testid") ?? "",
-        ]
-          .join(" ")
-          .toLowerCase();
-
-        const style = getComputedStyle(element);
-        const role = element.getAttribute("role");
-        const ariaModal = element.getAttribute("aria-modal") === "true";
-
-        const hasConsentIdentity =
-          consentTextPattern.test(text) ||
-          /cookie|consent|privacy|gdpr/i.test(identity);
-
-        const looksLikeOverlay =
-          style.position === "fixed" ||
-          style.position === "sticky" ||
-          role === "dialog" ||
-          role === "alertdialog" ||
-          ariaModal;
-
-        return hasConsentIdentity && looksLikeOverlay;
-      };
-
-      const candidates = [
-        ...document.querySelectorAll<HTMLElement>(
-          [
-            '[role="dialog"]',
-            '[role="alertdialog"]',
-            '[aria-modal="true"]',
-            '[id*="cookie" i]',
-            '[class*="cookie" i]',
-            '[id*="consent" i]',
-            '[class*="consent" i]',
-            '[id*="privacy" i]',
-            '[class*="privacy" i]',
-          ].join(","),
-        ),
-        ...document.querySelectorAll<HTMLElement>("body *"),
-      ];
-
-      const uniqueCandidates = [...new Set(candidates)];
-
-      for (const container of uniqueCandidates) {
-        if (!looksLikeConsentContainer(container)) {
-          continue;
-        }
-
-        const actions = container.querySelectorAll<HTMLElement>(
-          [
-            "button",
-            '[role="button"]',
-            'input[type="button"]',
-            'input[type="submit"]',
-          ].join(","),
-        );
-
-        let clicked = false;
-
-        for (const action of actions) {
-          const text = normalize(
-            action.innerText ||
-              action.getAttribute("aria-label") ||
-              (action as HTMLInputElement).value ||
-              "",
-          );
-
-          if (!consentActionPattern.test(text)) {
+        for (const element of candidates) {
+          const { position, display, visibility } = getComputedStyle(element);
+          if (
+            position !== "fixed" &&
+            position !== "sticky" &&
+            !element.matches(dialogSelector)
+          ) {
             continue;
           }
 
-          action.click();
-          clicked = true;
-          break;
-        }
-
-        if (!clicked) {
-          container.remove();
-        }
-      }
-    },
-    {
-      consentTextSource: CONSENT_TEXT_PATTERN.source,
-      consentActionSource: CONSENT_ACTION_PATTERN.source,
-    },
-  );
-
-  await delay(300);
-
-  await page.evaluate((consentTextSource) => {
-    const consentTextPattern = new RegExp(consentTextSource, "i");
-
-    const elements = document.querySelectorAll<HTMLElement>("body *");
-
-    for (const element of elements) {
-      const style = getComputedStyle(element);
-
-      if (
-        style.position !== "fixed" &&
-        style.position !== "sticky" &&
-        element.getAttribute("role") !== "dialog" &&
-        element.getAttribute("role") !== "alertdialog" &&
-        element.getAttribute("aria-modal") !== "true"
-      ) {
-        continue;
-      }
-
-      const text = element.innerText?.slice(0, 2_000) ?? "";
-
-      const identity = [
-        element.id,
-        element.className,
-        element.getAttribute("aria-label") ?? "",
-        element.getAttribute("data-testid") ?? "",
-      ]
-        .join(" ")
-        .toLowerCase();
-
-      if (
-        !consentTextPattern.test(text) &&
-        !/cookie|consent|privacy|gdpr/i.test(identity)
-      ) {
-        continue;
-      }
-
-      element.remove();
-    }
-
-    document.documentElement.style.removeProperty("overflow");
-    document.body.style.removeProperty("overflow");
-  }, CONSENT_TEXT_PATTERN.source);
-}
-
-/** Jumps every animation that ends to its end, so a capture shows the settled page instead of a frame mid-entrance. */
-async function finishAnimations(page: Page) {
-  await page.evaluate(async () => {
-    for (const animation of document.getAnimations()) {
-      const end = animation.effect?.getComputedTiming().endTime;
-      if (typeof end !== "number" || !Number.isFinite(end)) continue;
-      try {
-        animation.finish();
-      } catch {}
-    }
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-  }).catch(() => undefined);
-}
-
-async function waitForViewportReady(page: Page, maxWaitMs = 4_000) {
-  const deadline = Date.now() + maxWaitMs;
-
-  // 1. Trigger scroll/IntersectionObserver/lazy-render behavior.
-  await page.evaluate(async () => {
-    window.dispatchEvent(new Event("scroll"));
-
-    // Let browser run layout + intersection observers + rendering.
-    await new Promise<void>((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-    );
-  });
-  await finishAnimations(page);
-
-  // 2. Wait for currently visible DOM-backed visual assets, but never let an
-  // unresolved media event consume Puppeteer's much longer protocol timeout.
-  const assetWaitMs = Math.max(0, deadline - Date.now());
-  if (assetWaitMs > 0) {
-    // Keep this inline: page.evaluate serializes the function source, and bundler
-    // or coverage transforms can inject references that do not exist in the page.
-    await page.evaluate(async (timeoutMs) => {
-      const visible = (element: Element) => {
-        const rect = element.getBoundingClientRect();
-
-        return (
-          rect.width > 0 &&
-          rect.height > 0 &&
-          rect.bottom > 0 &&
-          rect.right > 0 &&
-          rect.top < innerHeight &&
-          rect.left < innerWidth
-        );
-      };
-      const waits: Promise<unknown>[] = [];
-      const assetWait = new AbortController();
-      const aborted = new Promise<void>((resolve) => {
-        assetWait.signal.addEventListener("abort", () => resolve(), {
-          once: true,
-        });
-      });
-
-      for (const element of [...document.querySelectorAll("*")].filter(
-        visible,
-      )) {
-        if (element instanceof HTMLImageElement) {
-          element.loading = "eager";
-          element.fetchPriority = "high";
-          waits.push(
-            Promise.race([element.decode().catch(() => undefined), aborted]),
-          );
-        }
-
-        if (element instanceof HTMLVideoElement) {
-          element.preload = "auto";
-
-          if (element.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
-            waits.push(
-              Promise.race([
-                new Promise<void>((resolve) => {
-                  const options = { once: true, signal: assetWait.signal };
-                  element.addEventListener(
-                    "loadeddata",
-                    () => resolve(),
-                    options,
-                  );
-                  element.addEventListener("error", () => resolve(), options);
-                  element.load();
-                }),
-                aborted,
-              ]),
-            );
-          }
-        }
-
-        const style = getComputedStyle(element);
-        for (const value of [
-          style.backgroundImage,
-          style.maskImage,
-          style.getPropertyValue("-webkit-mask-image"),
-        ]) {
-          for (const match of value.matchAll(
-            /url\(\s*["']?(.*?)["']?\s*\)/gi,
-          )) {
-            const src = match[1]?.trim();
-            if (!src || src.startsWith("#")) continue;
-
-            waits.push(
-              Promise.race([
-                new Promise<void>((resolve) => {
-                  const image = new Image();
-                  image.onload = () => {
-                    image
-                      .decode()
-                      .catch(() => undefined)
-                      .finally(resolve);
-                  };
-                  image.onerror = () => resolve();
-                  image.src = new URL(src, document.baseURI).href;
-                }),
-                aborted,
-              ]),
-            );
-          }
-        }
-      }
-
-      waits.push(Promise.race([document.fonts.ready, aborted]));
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-
-      try {
-        await Promise.race([
-          Promise.allSettled(waits),
-          new Promise<void>((resolve) => {
-            timeout = setTimeout(resolve, timeoutMs);
-          }),
-        ]);
-      } finally {
-        if (timeout) clearTimeout(timeout);
-        assetWait.abort();
-      }
-    }, assetWaitMs);
-  }
-
-  // 3. Catch fetches initiated by the lazy-loaded content.
-  const remaining = Math.max(0, deadline - Date.now());
-
-  if (remaining > 0) {
-    await page
-      .waitForNetworkIdle({
-        idleTime: 250,
-        timeout: remaining,
-      })
-      .catch(() => undefined);
-  }
-
-  // 4. Give canvas/WebGL/JS rendering several actual frames.
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) => {
-        let frames = 4;
-
-        const frame = () => {
-          if (--frames <= 0) resolve();
-          else requestAnimationFrame(frame);
-        };
-
-        requestAnimationFrame(frame);
-      }),
-  );
-}
-
-async function captureViewportScreenshot(
-  page: Page,
-  scrollY: number,
-): Promise<PendingScreenshot> {
-  const bytes = await page.screenshot({
-    type: "webp",
-    quality: IMAGE_QUALITY,
-    fullPage: false,
-    encoding: "binary",
-  });
-
-  return {
-    mimeType: "image/webp",
-    bytes,
-    scrollY,
-  };
-}
-
-async function captureFullPage(
-  page: Page,
-  minimumPageHeight = 0,
-): Promise<Screenshot> {
-  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
-  await settleScrolledPage(page);
-  await finishAnimations(page);
-  const {
-    width,
-    pageHeight: measuredPageHeight,
-    viewportHeight,
-  } = await page.evaluate(() => {
-    const root = document.scrollingElement ?? document.documentElement;
-    return {
-      width: document.documentElement.clientWidth || window.innerWidth,
-      pageHeight: Math.max(root.scrollHeight, window.innerHeight),
-      viewportHeight: window.innerHeight,
-    };
-  });
-  // Scrolling back to the top can collapse lazy content, so the top measurement
-  // can be shorter than the height observed after the full scroll pass.
-  const { height } = resolveFullPageBounds({
-    measuredPageHeight,
-    minimumPageHeight,
-    viewportHeight,
-    maxViewports: MAX_FULL_PAGE_VIEWPORTS,
-  });
-
-  const bytes = await page.screenshot({
-    type: "webp",
-    quality: IMAGE_QUALITY,
-    encoding: "binary",
-    captureBeyondViewport: true,
-    clip: { x: 0, y: 0, width, height },
-  });
-
-  return {
-    name: "Full page",
-    mimeType: "image/webp",
-    bytes,
-  };
-}
-
-function finalizeScreenshots(
-  captures: PendingScreenshot[],
-  pageHeight: number,
-  viewportHeight: number,
-) {
-  const bottom = Math.max(0, pageHeight - viewportHeight);
-
-  return captures.map((screenshot): Screenshot => {
-    const scrollPercentage =
-      bottom === 0
-        ? 0
-        : Math.min(100, Math.round((screenshot.scrollY / bottom) * 100));
-    const name =
-      bottom === 0
-        ? "Entire page"
-        : scrollPercentage === 0
-          ? "Top of page"
-          : scrollPercentage === 100
-            ? "Bottom of page"
-            : `Page at ${scrollPercentage}%`;
-
-    return {
-      name,
-      mimeType: screenshot.mimeType,
-      bytes: screenshot.bytes,
-    };
-  });
-}
-
-async function traversePage(
-  page: Page,
-  {
-    signal,
-    includeScreenshots,
-    collectDesign,
-    hidePinnedHeaders,
-  }: {
-    signal: AbortSignal;
-    includeScreenshots: boolean;
-    collectDesign: boolean;
-    hidePinnedHeaders: boolean;
-  },
-): Promise<{
-  design: CapturedDesign | null;
-  screenshots: Screenshot[];
-  pageHeight: number;
-}> {
-  const captures: PendingScreenshot[] = [];
-  const captureBinding = "__bloomCaptureViewport";
-
-  await page.exposeFunction(captureBinding, async (scrollY: number) => {
-    throwIfAborted(signal);
-    await settleScrolledPage(page);
-    throwIfAborted(signal);
-
-    if (!includeScreenshots) return;
-
-    captures.push(await captureViewportScreenshot(page, scrollY));
-  });
-
-  const raw = await page
-    .evaluate(
-      async ({
-        maxScrollPositions,
-        scrollStepRatio,
-        maxColors,
-        maxFonts,
-        captureBinding,
-        collectDesign,
-        hidePinnedHeaders,
-      }) => {
-        const meaningfulColor = (value: string) =>
-          Boolean(value) &&
-          value !== "transparent" &&
-          value !== "rgba(0, 0, 0, 0)";
-        const colorCounts = new Map<string, number>();
-        const recordColor = (color: string) => {
-          if (meaningfulColor(color)) {
-            colorCounts.set(color, (colorCounts.get(color) ?? 0) + 1);
-          }
-        };
-        const firstFamily = (value: string) => {
-          const match = /^\s*(?:"([^"]+)"|'([^']+)'|([^,]+))/.exec(value);
-          return (
-            (match?.[1] ?? match?.[2] ?? match?.[3])?.trim().toLowerCase() ?? ""
-          );
-        };
-        const hasDirectText = (element: Element) => {
-          for (const child of element.childNodes) {
+          if (firstPass) {
+            const { width, height } = element.getBoundingClientRect();
             if (
-              child.nodeType === Node.TEXT_NODE &&
-              (child.textContent ?? "").trim()
+              width <= 0 ||
+              height <= 0 ||
+              display === "none" ||
+              visibility === "hidden"
             ) {
-              return true;
-            }
-          }
-          return false;
-        };
-        const usedFontFamilies = new Set<string>();
-
-        if (collectDesign) {
-          await document.fonts.ready;
-        }
-
-        let nextScrollY = 0;
-        let scannedPositions = 0;
-
-        while (scannedPositions < maxScrollPositions) {
-          const root = document.scrollingElement ?? document.documentElement;
-          const bottom = Math.max(0, root.scrollHeight - window.innerHeight);
-          window.scrollTo({
-            top: Math.min(nextScrollY, bottom),
-            behavior: "instant",
-          });
-          const captureViewport = (
-            window as unknown as Record<
-              string,
-              (scrollY: number) => Promise<void>
-            >
-          )[captureBinding];
-          await captureViewport(Math.round(window.scrollY));
-          scannedPositions += 1;
-
-          // A pinned header repeats over the top of every later frame and reads as content
-          // overlapping it; frames after the first show the page without it.
-          if (hidePinnedHeaders && scannedPositions === 1) {
-            try {
-              for (const element of document.querySelectorAll<HTMLElement>(
-                "body *",
-              )) {
-                const style = getComputedStyle(element);
-                if (style.position !== "fixed" && style.position !== "sticky")
-                  continue;
-                const rect = element.getBoundingClientRect();
-                if (
-                  rect.top > 24 ||
-                  rect.height > window.innerHeight * 0.3 ||
-                  rect.width < window.innerWidth * 0.5
-                )
-                  continue;
-                element.dataset.bloomHiddenPinned = element.style.visibility;
-                element.style.visibility = "hidden";
-              }
-            } catch {
-              // Header hiding is best-effort and must not abort the traversal.
-            }
-          }
-
-          if (collectDesign) {
-            const candidates = document.body.querySelectorAll("*");
-            for (let index = -1; index < candidates.length; index += 1) {
-              const element = index === -1 ? document.body : candidates[index]!;
-              const computed = getComputedStyle(element);
-              if (
-                computed.display === "none" ||
-                computed.visibility === "hidden" ||
-                Number(computed.opacity) === 0
-              ) {
-                continue;
-              }
-              const rect = element.getBoundingClientRect();
-              if (
-                computed.display !== "contents" &&
-                !(
-                  rect.width > 0 &&
-                  rect.height > 0 &&
-                  rect.bottom >= -80 &&
-                  rect.top <= window.innerHeight + 80 &&
-                  rect.right >= -80 &&
-                  rect.left <= window.innerWidth + 80
-                )
-              ) {
-                continue;
-              }
-              recordColor(computed.color);
-              recordColor(computed.backgroundColor);
-              recordColor(computed.borderTopColor);
-              recordColor(computed.borderRightColor);
-              recordColor(computed.borderBottomColor);
-              recordColor(computed.borderLeftColor);
-              if (hasDirectText(element)) {
-                const family = firstFamily(computed.fontFamily);
-                if (family) usedFontFamilies.add(family);
-              }
-            }
-          }
-
-          const currentRoot =
-            document.scrollingElement ?? document.documentElement;
-          const currentBottom = Math.max(
-            0,
-            currentRoot.scrollHeight - window.innerHeight,
-          );
-          if (window.scrollY >= currentBottom) {
-            break;
-          }
-          const step = Math.max(
-            1,
-            Math.floor(window.innerHeight * scrollStepRatio),
-          );
-          nextScrollY = Math.min(currentBottom, window.scrollY + step);
-        }
-
-        if (hidePinnedHeaders) {
-          try {
-            for (const element of document.querySelectorAll<HTMLElement>(
-              "[data-bloom-hidden-pinned]",
-            )) {
-              element.style.visibility =
-                element.dataset.bloomHiddenPinned ?? "";
-              delete element.dataset.bloomHiddenPinned;
-            }
-          } catch {
-            // Restoring pinned headers is best-effort.
-          }
-        }
-
-        const root = document.scrollingElement ?? document.documentElement;
-        const fonts: string[] = [];
-        const seenFonts = new Set<string>();
-
-        if (collectDesign) {
-          for (const font of document.fonts) {
-            if (fonts.length >= maxFonts) break;
-            if (font.status !== "loaded") continue;
-            const family = font.family.replace(/["']/g, "").trim();
-            const key = family.toLowerCase();
-            if (!family || seenFonts.has(key) || !usedFontFamilies.has(key))
               continue;
-            seenFonts.add(key);
-            fonts.push(family);
+            }
           }
+
+          const text = element.innerText?.slice(0, 2_000) ?? "";
+          const identity = [
+            element.id,
+            element.className,
+            element.getAttribute("aria-label"),
+            element.getAttribute("data-testid"),
+          ].join(" ");
+          if (
+            !consentText.test(firstPass ? normalize(text) : text) &&
+            !/cookie|consent|privacy|gdpr/i.test(identity)
+          ) {
+            continue;
+          }
+
+          const action =
+            firstPass &&
+            [
+              ...element.querySelectorAll<HTMLElement>(
+                'button, [role="button"], input[type="button"], input[type="submit"]',
+              ),
+            ].find((control) => {
+              const label =
+                control.innerText ||
+                control.getAttribute("aria-label") ||
+                (control as HTMLInputElement).value ||
+                "";
+              return consentAction.test(normalize(label));
+            });
+          if (action) action.click();
+          else element.remove();
         }
 
-        const colors = collectDesign
-          ? [...colorCounts]
-              .sort((left, right) => right[1] - left[1])
-              .slice(0, maxColors)
-              .map(([color]) => color)
-          : [];
-
-        return {
-          design: collectDesign ? { fonts, colors } : null,
-          traversal: {
-            pageHeight: Math.max(root.scrollHeight, window.innerHeight),
-            viewportHeight: window.innerHeight,
-          },
-        };
+        if (!firstPass) {
+          document.documentElement.style.removeProperty("overflow");
+          document.body.style.removeProperty("overflow");
+        }
       },
       {
-        maxScrollPositions: MAX_SCROLL_POSITIONS,
-        scrollStepRatio: SCROLL_STEP_RATIO,
-        maxColors: MAX_COLORS,
-        maxFonts: MAX_FONTS,
-        captureBinding,
-        collectDesign,
-        hidePinnedHeaders: includeScreenshots && hidePinnedHeaders,
+        firstPass,
+        consentTextSource: CONSENT_TEXT_PATTERN.source,
+        consentActionSource: CONSENT_ACTION_PATTERN.source,
       },
-    )
-    .finally(async () => {
-      await page.removeExposedFunction(captureBinding).catch(() => undefined);
-    });
-
-  const screenshots = finalizeScreenshots(
-    captures,
-    raw.traversal.pageHeight,
-    raw.traversal.viewportHeight,
-  );
-
-  return {
-    design: raw.design,
-    screenshots,
-    pageHeight: raw.traversal.pageHeight,
-  };
+    );
+    if (firstPass) await delay(300);
+  }
 }
 
-async function pageSummary(page: Page) {
-  return page.evaluate(() => ({
-    title: document.title.trim(),
-    text: document.body?.innerText?.slice(0, 5_000) ?? "",
-  }));
+async function pageSummary(page: Page, preview: boolean) {
+  return page.evaluate((inspectPreview) => {
+    const brokenImages = new Set<string>();
+    if (inspectPreview) {
+      for (const image of document.images) {
+        if (
+          !image.complete ||
+          image.naturalWidth ||
+          !image.currentSrc ||
+          !image.getClientRects().length
+        )
+          continue;
+        const source = new URL(image.currentSrc, location.href);
+        if (source.origin === location.origin)
+          brokenImages.add(source.pathname);
+        if (brokenImages.size === 6) break;
+      }
+    }
+    return {
+      title: inspectPreview ? "" : document.title.trim(),
+      text: inspectPreview
+        ? ""
+        : (document.body?.innerText?.slice(0, 5_000) ?? ""),
+      brokenImages: [...brokenImages],
+      horizontalOverflowPx: inspectPreview
+        ? Math.max(
+            0,
+            document.documentElement.scrollWidth -
+              document.documentElement.clientWidth,
+          )
+        : 0,
+    };
+  }, preview);
 }
 
 function pageWasBlocked(
@@ -1116,13 +644,6 @@ function pageWasBlocked(
   );
 }
 
-async function settleScrolledPage(page: Page) {
-  await Promise.all([
-    waitForNetworkIdle(page, 1_200, 300),
-    waitForViewportReady(page, 1_500),
-  ]);
-}
-
 function finalUrl(target: ResolvedTarget, page: Page) {
   const url = new URL(page.url());
 
@@ -1133,177 +654,212 @@ function finalUrl(target: ResolvedTarget, page: Page) {
   return sanitizedUrl(url.toString());
 }
 
+async function performGesture(
+  page: Page,
+  selector: string,
+  gesture: NonNullable<ScrapeAction["gesture"]>,
+  dragBy: ScrapeAction["dragBy"],
+) {
+  const handle = await page.locator(selector).setTimeout(4_000).waitHandle();
+  try {
+    await handle.scrollIntoView();
+    const box = await handle.boundingBox();
+    if (!box) throw new Error("The element has no visible box.");
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    if (gesture === "drag") {
+      await page.mouse.down();
+      try {
+        await page.mouse.move(x + (dragBy?.x ?? 0), y + (dragBy?.y ?? 0), {
+          steps: 10,
+        });
+      } finally {
+        await page.mouse.up();
+      }
+    }
+    await delay(400);
+  } finally {
+    await handle.dispose().catch(() => undefined);
+  }
+}
+
+async function runActions(
+  page: Page,
+  actions: ScrapeAction[],
+  signal: AbortSignal,
+) {
+  for (const [
+    index,
+    { selector, fill, gesture, dragBy },
+  ] of actions.entries()) {
+    signal.throwIfAborted();
+    try {
+      const target = pageSelector(selector);
+      if (gesture) {
+        await performGesture(page, target, gesture, dragBy);
+        continue;
+      }
+
+      const namedField = fill !== null && target.startsWith("::-p-text(");
+      const control = (
+        namedField
+          ? Locator.race([
+              page.locator(
+                `::-p-aria(${selector.trim().replace(/[\\()]/g, "\\$&")})`,
+              ),
+              page.locator(
+                `[placeholder="${selector.trim().replace(/["\\]/g, "\\$&")}"]`,
+              ),
+            ])
+          : page.locator(target)
+      ).setTimeout(4_000);
+      if (fill === null) await control.click();
+      else await control.fill(fill);
+    } catch {
+      signal.throwIfAborted();
+      return `Step ${index + 1} of ${actions.length} could not ${gesture ?? (fill === null ? "click" : "fill")} \`${selector}\`: nothing visible and enabled matched it within 4 seconds.${index > 0 ? ` Steps 1 to ${index} ran.` : ""} The screenshot shows the page at that moment.`;
+    }
+  }
+}
+
 async function scrapeRenderedPageWithBrowser(
   browser: Browser,
-  options: ScrapeOptions,
+  target: ResolvedTarget,
+  options: Omit<ScrapeOptions, "projectId" | "url">,
 ): Promise<RenderedPageScrape> {
-  throwIfAborted(options.signal);
+  options.signal.throwIfAborted();
 
-  const target = await resolveTarget(options);
   if (options.actions?.length && target.targetKind !== "preview") {
     throw new Error(
       "Preview interactions require a relative route in the current project.",
     );
   }
-  const context = await browser.createBrowserContext();
-  const page = await context.newPage();
   const localTarget =
     target.targetKind === "preview" ||
     isLocalHostname(target.destination.hostname);
-
-  const diagnostics = attachDiagnostics(page, target);
-
-  const handleAbort = () => {
-    void context.close().catch(() => undefined);
-  };
-
-  options.signal.addEventListener("abort", handleAbort, { once: true });
-
-  try {
-    await configurePage(browser, page, target, options);
-
-    const response = await navigate(page, target.destination, options.signal);
-
-    await waitForDocumentReady(page);
-
-    await waitForNetworkIdle(page, 10_000);
-
-    // A dialog or privacy control can be the requested project UI.
-    if (target.targetKind === "public") await dismissPageObstructions(page);
-
-    const placeholderLinks =
-      target.targetKind === "preview"
-        ? await page.$$eval('a[href="#"]', (links) =>
-            [
-              ...new Set(
-                links
-                  .filter((link) => link.getClientRects().length)
-                  .map((link) =>
-                    (link.textContent || link.getAttribute("aria-label") || "")
-                      .trim()
-                      .slice(0, 120),
-                  )
-                  .filter(Boolean),
-              ),
-            ].slice(0, 12),
-          )
-        : undefined;
-
-    if (options.actions?.length) {
-      // A step that cannot run stops the interaction there; the capture then shows what the page looked like.
-      let interactionError: string | undefined;
-      const total = options.actions.length;
-      for (const [index, { selector, fill }] of options.actions.entries()) {
-        throwIfAborted(options.signal);
-        try {
-          const control = page.locator(pageSelector(selector)).setTimeout(4_000);
-          if (fill === null) await control.click();
-          else await control.fill(fill);
-        } catch {
-          throwIfAborted(options.signal);
-          interactionError = `Step ${index + 1} of ${total} could not ${fill === null ? "click" : "fill"} \`${selector}\`: nothing visible and enabled matched it within 4 seconds.${index > 0 ? ` Steps 1 to ${index} ran.` : ""} The screenshot shows the page at that moment.`;
-          break;
-        }
-      }
-      if (!interactionError && options.expectVisible) {
-        await page.waitForSelector(pageSelector(options.expectVisible), {
-          visible: true,
-          timeout: 5_000,
-        }).catch(() => {
-          throwIfAborted(options.signal);
-          interactionError = `All ${total} steps ran, but \`${options.expectVisible}\` did not become visible within 5 seconds. The screenshot shows the state the page reached.`;
-        });
-      }
-      await waitForNetworkIdle(page, 2_000, 350);
-      await waitForViewportReady(page);
-      const frame = await captureViewportScreenshot(page, 0);
-      return {
+  return withPage(
+    browser,
+    options.signal,
+    {
+      viewport: viewports[options.viewport],
+      theme: options.theme,
+      previewOrigin: target.previewOrigin,
+      interactive: Boolean(options.actions?.length),
+    },
+    async (page) => {
+      const diagnostics =
+        target.targetKind === "preview" ? attachDiagnostics(page) : null;
+      const response = await navigate(page, target.destination, options.signal);
+      const status = response?.status() ?? 0;
+      const pageResult = () => ({
         targetKind: target.targetKind,
         url: finalUrl(target, page),
-        status: response?.status() ?? 0,
-        screenshots: [
-          {
-            name: interactionError ? "Where the interaction stopped" : "After interaction",
-            mimeType: frame.mimeType,
-            bytes: frame.bytes,
-          },
-        ],
-        fullPage: null,
-        design: null,
-        diagnostics: diagnostics?.length ? diagnostics : null,
-        blocked: false,
-        ...(interactionError ? { interactionError } : {}),
-      };
-    }
+        status,
+        diagnostics: diagnostics?.length ? [...diagnostics] : null,
+      });
 
-    const capture = await traversePage(page, {
-      signal: options.signal,
-      includeScreenshots: Boolean(options.deep),
-      collectDesign: !localTarget,
-      hidePinnedHeaders: localTarget,
-    });
+      await waitForDocumentReady(page);
 
-    const fullPage = options.deep
-      ? null
-      : await captureFullPage(page, capture.pageHeight);
+      await waitForNetworkIdle(page, 10_000);
 
-    let summary = await pageSummary(page);
-    const status = response?.status() ?? 0;
+      // A dialog or privacy control can be the requested project UI.
+      if (target.targetKind === "public") await dismissPageObstructions(page);
 
-    let blocked = pageWasBlocked(
-      target.targetKind,
-      status,
-      summary.title,
-      summary.text,
-    );
+      if (options.actions?.length) {
+        const interactionError = await runActions(
+          page,
+          options.actions,
+          options.signal,
+        );
+        await waitForNetworkIdle(page, 2_000, 350);
+        await waitForViewportReady(page);
+        const bytes = await captureViewportScreenshot(page);
+        return {
+          ...pageResult(),
+          screenshots: [
+            {
+              name: interactionError
+                ? "Where the interaction stopped"
+                : "After interaction",
+              mimeType: "image/webp",
+              bytes,
+            },
+          ],
+          fullPage: null,
+          design: null,
+          blocked: false,
+          ...(interactionError ? { interactionError } : {}),
+        };
+      }
 
-    if (blocked && status < 400) {
-      await delay(3_000);
+      const inspectOpening =
+        options.inspectOpening && target.targetKind === "preview";
+      const capture = await traversePage(page, {
+        signal: options.signal,
+        screenshotLimit: options.deep ? Infinity : inspectOpening ? 2 : 0,
+        collectDesign: !localTarget,
+        hidePinnedHeaders: Boolean(options.deep) && localTarget,
+      });
 
-      summary = await pageSummary(page);
+      const fullPage = options.deep
+        ? null
+        : await captureFullPage(page, capture.pageHeight);
 
-      blocked = pageWasBlocked(
+      const preview = target.targetKind === "preview";
+      let summary = await pageSummary(page, preview);
+
+      let blocked = pageWasBlocked(
         target.targetKind,
         status,
         summary.title,
         summary.text,
       );
-    }
 
-    if (options.deep) {
-      capture.screenshots = selectScreenshots(
-        capture.screenshots,
-        MAX_SCREENSHOTS,
-      );
-    }
+      if (blocked && status < 400) {
+        await delay(3_000);
 
-    return {
-      targetKind: target.targetKind,
+        summary = await pageSummary(page, preview);
 
-      url: finalUrl(target, page),
-      placeholderLinks,
-      ...(target.targetKind === "preview" ? { previewText: summary.text } : {}),
-      status,
+        blocked = pageWasBlocked(
+          target.targetKind,
+          status,
+          summary.title,
+          summary.text,
+        );
+      }
 
-      screenshots: capture.screenshots,
-      fullPage,
-      design: capture.design,
+      if (options.deep) {
+        capture.screenshots = selectScreenshots(
+          capture.screenshots,
+          MAX_SCREENSHOTS,
+        );
+      }
 
-      diagnostics:
-        diagnostics && diagnostics.length > 0 ? [...diagnostics] : null,
-
-      blocked,
-    };
-  } finally {
-    options.signal.removeEventListener("abort", handleAbort);
-
-    await context.close().catch(() => undefined);
-  }
+      return {
+        ...pageResult(),
+        ...(preview
+          ? {
+              brokenImages: summary.brokenImages,
+              horizontalOverflowPx: summary.horizontalOverflowPx,
+            }
+          : {}),
+        screenshots:
+          fullPage && capture.screenshots.length === 1
+            ? []
+            : capture.screenshots,
+        fullPage,
+        design: capture.design,
+        blocked,
+      };
+    },
+  );
 }
 
-export async function scrapeRenderedPage(
-  options: ScrapeOptions,
-): Promise<RenderedPageScrape> {
+async function withBrowser<T>(
+  signal: AbortSignal,
+  run: (browser: Browser) => Promise<T>,
+): Promise<T> {
   const chromium =
     usesVercelSandbox && !process.env.BLOOM_CHROMIUM_PATH
       ? (await import("@sparticuz/chromium")).default
@@ -1344,12 +900,421 @@ export async function scrapeRenderedPage(
     executablePath,
     headless: chromium ? "shell" : true,
     args,
-    signal: options.signal,
+    signal,
   });
 
   try {
-    return await scrapeRenderedPageWithBrowser(browser, options);
+    return await run(browser);
   } finally {
     await browser.close().catch(() => undefined);
   }
+}
+
+export async function scrapeRenderedPage(
+  options: ScrapeOptions,
+): Promise<RenderedPageScrape> {
+  options.signal.throwIfAborted();
+  const target = await resolveTarget(options.url, () =>
+    getPreviewOrigin(options.projectId, options.signal),
+  );
+  return withBrowser(options.signal, (browser) =>
+    scrapeRenderedPageWithBrowser(browser, target, options),
+  );
+}
+
+const privateReferenceAddresses = new BlockList();
+for (const [address, prefix] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 3],
+] as const)
+  privateReferenceAddresses.addSubnet(address, prefix, "ipv4");
+
+export type ReferenceBrowser = {
+  links: (
+    url: URL,
+  ) => Promise<{ url: string; label: string; inHeading: boolean }[]>;
+  capture: (url: URL) => Promise<{ url: string; bytes: Uint8Array } | null>;
+};
+
+/** Reuse Bloom's Chromium and viewport capture for the public gallery lookup. */
+export function withReferenceBrowser<T>(
+  signal: AbortSignal,
+  run: (pages: ReferenceBrowser) => Promise<T>,
+) {
+  const publicHosts = new Map<string, Promise<boolean>>();
+  const publicHost = (name: string) => {
+    const host = name.replace(/\.$/u, "");
+    if (
+      isIP(host.replace(/^\[|\]$/g, "")) ||
+      !host.includes(".") ||
+      /\.(?:localhost|local|internal)$/i.test(host)
+    )
+      return Promise.resolve(false);
+    const previous = publicHosts.get(host);
+    if (previous) return previous;
+    const checked = lookup(host, { all: true }).then(
+      (addresses) =>
+        addresses.length > 0 &&
+        addresses.every(({ address, family }) =>
+          family === 4
+            ? !privateReferenceAddresses.check(address, "ipv4")
+            : /^[23]/.test(address),
+        ),
+      () => false,
+    );
+    publicHosts.set(host, checked);
+    return checked;
+  };
+  return withBrowser(signal, (browser) => {
+    const open = async <R>(
+      destination: URL,
+      inspect: (page: Page) => Promise<R>,
+      linksOnly = false,
+    ): Promise<R | null> =>
+      withPage(
+        browser,
+        signal,
+        {
+          viewport: viewports.desktop,
+        },
+        async (page) => {
+          await page.setBypassServiceWorker(true);
+          if (linksOnly) await page.setJavaScriptEnabled(false);
+          await page.setRequestInterception(true);
+          page.on("request", (request) => {
+            if (request.isInterceptResolutionHandled()) return;
+            const url = new URL(request.url());
+            const allowed =
+              !signal.aborted &&
+              ["GET", "HEAD", "OPTIONS"].includes(request.method()) &&
+              (["data:", "blob:"].includes(url.protocol) ||
+                (["https:", "http:"].includes(url.protocol) &&
+                  !url.port &&
+                  !url.username &&
+                  !url.password &&
+                  (!linksOnly ||
+                    (request.resourceType() === "document" &&
+                      url.hostname.replace(/^www\./, "") ===
+                        destination.hostname.replace(/^www\./, "")))));
+            const check =
+              allowed && (url.protocol === "http:" || url.protocol === "https:")
+                ? publicHost(url.hostname)
+                : allowed;
+            void Promise.resolve(check)
+              .then((pass) =>
+                pass && !signal.aborted
+                  ? request.continue()
+                  : request.abort("blockedbyclient"),
+              )
+              .catch(() => undefined);
+          });
+          const response = await page.goto(destination.href, {
+            waitUntil: "domcontentloaded",
+            timeout: linksOnly ? 5_000 : 8_000,
+          });
+          if (!response?.ok()) return null;
+          return await inspect(page);
+        },
+      );
+    return run({
+      links: async (url) =>
+        (await open(
+          url,
+          (page) =>
+            page.$$eval("a[href]", (links) =>
+              links.map((link) => ({
+                url: (link as HTMLAnchorElement).href,
+                label: (
+                  link.textContent?.trim() ||
+                  link.getAttribute("aria-label") ||
+                  link.getAttribute("title") ||
+                  ""
+                ).replace(/\s+/g, " "),
+                inHeading: Boolean(
+                  link.closest("h1") || link.querySelector("h1"),
+                ),
+              })),
+            ),
+          true,
+        )) ?? [],
+      capture: (url) =>
+        open(url, async (page) => {
+          await Promise.all([
+            waitForNetworkIdle(page, 1_500, 350),
+            waitForViewportReady(page, 1_500),
+          ]);
+          const { title, text } = await pageSummary(page, false);
+          if (pageWasBlocked("public", 200, title, text)) return null;
+          await dismissPageObstructions(page);
+          const bytes = await captureViewportScreenshot(page);
+          return { url: sanitizedUrl(page.url()), bytes };
+        }),
+    });
+  });
+}
+
+type SiteSweepPage = {
+  path: string;
+  routeFile: string | null;
+  status: number;
+  diagnostics: string[];
+  brokenImages: string[];
+  overflowPx: number;
+  sourceNames: { file: string; excerpt: string }[];
+};
+
+export type SiteSweep = {
+  pages: SiteSweepPage[];
+  /** Linked paths that returned an error status, and the page that linked each. */
+  brokenLinks: { href: string; status: number; from: string | null }[];
+  /** Page files no opened path matched. */
+  unreachedRoutes: string[];
+  /** Linked paths left unopened by the page, route and time caps. */
+  skipped: number;
+  /** Paths of the images the opened pages actually displayed. */
+  loadedImages: string[];
+  durationMs: number;
+};
+
+const SWEEP_MAX_PAGES = 30;
+const SWEEP_MAX_PER_ROUTE = 2;
+const SWEEP_CONCURRENCY = 4;
+const SWEEP_BUDGET_MS = 90_000;
+
+async function scrollThroughPage(page: Page) {
+  await page
+    .evaluate(async () => {
+      const height = document.documentElement.scrollHeight;
+      for (let y = 0; y < height; y += window.innerHeight) {
+        window.scrollTo(0, y);
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+      window.scrollTo(0, 0);
+    })
+    .catch(() => undefined);
+}
+
+async function sweepPage(
+  browser: Browser,
+  origin: string,
+  path: string,
+  options: {
+    signal: AbortSignal;
+    routeFiles: string[];
+    authoredFiles: string[];
+  },
+) {
+  const destination = new URL(path, origin);
+  return withPage(
+    browser,
+    options.signal,
+    { viewport: viewports.desktop, previewOrigin: origin },
+    async (page) => {
+      const diagnostics = attachDiagnostics(page);
+      const response = await navigate(page, destination, options.signal);
+      await waitForDocumentReady(page, 8_000);
+      await scrollThroughPage(page);
+      await waitForNetworkIdle(page, 3_000, 500);
+      const facts = await page.evaluate(() => {
+        const pathOf = (value: string) => {
+          const url = new URL(value, location.href);
+          if (url.origin !== location.origin) return null;
+          const clean =
+            url.pathname.length > 1
+              ? url.pathname.replace(/\/+$/, "")
+              : url.pathname;
+          return clean || "/";
+        };
+        const links = new Set<string>();
+        for (const link of document.querySelectorAll("a[href]")) {
+          const href = link.getAttribute("href") ?? "";
+          if (/^(?:mailto|tel|javascript):/i.test(href) || href.startsWith("#"))
+            continue;
+          try {
+            const found = pathOf(href);
+            if (found) links.add(found);
+          } catch {}
+        }
+        const broken = new Set<string>();
+        const loaded = new Set<string>();
+        for (const image of document.images) {
+          if (!image.currentSrc || !image.getClientRects().length) continue;
+          let source: URL;
+          try {
+            source = new URL(image.currentSrc, location.href);
+          } catch {
+            continue;
+          }
+          if (source.origin !== location.origin) continue;
+          const shown =
+            source.pathname === "/_next/image"
+              ? decodeURIComponent(
+                  source.searchParams.get("url") ?? source.pathname,
+                )
+              : source.pathname;
+          if (image.complete && image.naturalWidth === 0) broken.add(shown);
+          else if (image.naturalWidth > 0) loaded.add(shown);
+        }
+        return {
+          text: (document.body?.innerText ?? "").slice(0, 30_000),
+          links: [...links],
+          brokenImages: [...broken].slice(0, 6),
+          loadedImages: [...loaded],
+          overflowPx: Math.max(
+            0,
+            document.documentElement.scrollWidth -
+              document.documentElement.clientWidth,
+          ),
+        };
+      });
+      const brokenSet = new Set(facts.brokenImages);
+      const result: SiteSweepPage = {
+        path,
+        routeFile: routeFileFor(path, options.routeFiles),
+        status: response?.status() ?? 0,
+        diagnostics: diagnostics
+          .filter(
+            (entry) =>
+              !(
+                (entry.kind === "http" || entry.kind === "request-failed") &&
+                entry.url &&
+                [...brokenSet].some((image) => entry.url!.includes(image))
+              ),
+          )
+          .map((entry) => entry.message),
+        brokenImages: facts.brokenImages,
+        overflowPx: facts.overflowPx,
+        sourceNames: visibleSourceNames(facts.text, options.authoredFiles),
+      };
+      return { result, links: facts.links, loaded: facts.loadedImages };
+    },
+  );
+}
+
+/** Opens the pages of a running site from its root and its page files, and reports what visitors would hit. */
+async function sweepSiteAt(
+  browser: Browser,
+  origin: string,
+  options: {
+    signal: AbortSignal;
+    routeFiles: string[];
+    authoredFiles: string[];
+  },
+): Promise<SiteSweep> {
+  const started = Date.now();
+  const queue: string[] = [
+    ...new Set(["/", ...staticRoutePaths(options.routeFiles)]),
+  ];
+  const queued = new Set(queue);
+  const linkedFrom = new Map<string, string>();
+  const perRoute = new Map<string, number>();
+  const pages: SiteSweepPage[] = [];
+  const loaded = new Set<string>();
+  let skipped = 0;
+  let running = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    const pump = () => {
+      if (options.signal.aborted) return reject(options.signal.reason);
+      while (
+        running < SWEEP_CONCURRENCY &&
+        queue.length > 0 &&
+        pages.length + running < SWEEP_MAX_PAGES &&
+        Date.now() - started < SWEEP_BUDGET_MS
+      ) {
+        const path = queue.shift()!;
+        const file = routeFileFor(path, options.routeFiles);
+        const dynamic = file && /\[/.test(file);
+        if (dynamic && (perRoute.get(file) ?? 0) >= SWEEP_MAX_PER_ROUTE) {
+          skipped += 1;
+          continue;
+        }
+        if (file) perRoute.set(file, (perRoute.get(file) ?? 0) + 1);
+        running += 1;
+        sweepPage(browser, origin, path, options)
+          .then(({ result, links, loaded: images }) => {
+            pages.push(result);
+            images.forEach((image) => loaded.add(image));
+            for (const link of links) {
+              if (
+                queued.has(link) ||
+                /\.[a-z0-9]{1,6}$/i.test(link.split("/").at(-1) ?? "") ||
+                /^\/(?:api|_next)(?:\/|$)/.test(link)
+              )
+                continue;
+              queued.add(link);
+              linkedFrom.set(link, path);
+              queue.push(link);
+            }
+          })
+          .catch((error) => {
+            if (options.signal.aborted) return reject(error);
+            pages.push({
+              path,
+              routeFile: routeFileFor(path, options.routeFiles),
+              status: 0,
+              diagnostics: [
+                `The page could not be opened: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`.slice(
+                  0,
+                  300,
+                ),
+              ],
+              brokenImages: [],
+              overflowPx: 0,
+              sourceNames: [],
+            });
+          })
+          .finally(() => {
+            running -= 1;
+            pump();
+          });
+      }
+      if (running === 0) {
+        skipped += queue.length;
+        resolve();
+      }
+    };
+    pump();
+  });
+
+  const visited = new Set(
+    pages
+      .map((page) => page.routeFile)
+      .filter((file): file is string => Boolean(file)),
+  );
+  return {
+    pages: pages.sort((a, b) => a.path.localeCompare(b.path)),
+    brokenLinks: pages
+      .filter((page) => page.status >= 400)
+      .map((page) => ({
+        href: page.path,
+        status: page.status,
+        from: linkedFrom.get(page.path) ?? null,
+      })),
+    unreachedRoutes: options.routeFiles.filter((file) => !visited.has(file)),
+    skipped,
+    loadedImages: [...loaded],
+    durationMs: Date.now() - started,
+  };
+}
+
+/** The site sweep for a project's running preview. */
+export async function sweepProjectSite(options: {
+  projectId: string;
+  signal: AbortSignal;
+  routeFiles: string[];
+  authoredFiles: string[];
+}) {
+  const origin = await getPreviewOrigin(options.projectId, options.signal);
+  return withBrowser(options.signal, (browser) =>
+    sweepSiteAt(browser, origin, options),
+  );
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { resolveFullPageBounds } from "../lib/runtime/full-page-height.ts";
+import { resolveFullPageBounds } from "../lib/runtime/page-capture.ts";
 
 test("resolves full-page height from measurements and the viewport limit", () => {
   assert.deepEqual(
