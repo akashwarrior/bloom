@@ -10,7 +10,7 @@ import type { MessageBoundary } from "@/ai/context/checkpoint";
 import {
   createProjectFileObjectKey,
   getProjectFile,
-  putProjectFile,
+  putStoredObject,
 } from "@/lib/storage";
 
 import type { RuntimeFile } from "@/lib/runtime/protocol";
@@ -21,6 +21,8 @@ import {
 } from "@/lib/runtime/source-limits";
 
 export class ProjectSourceNotFound extends Error {}
+
+const BINARY_MEDIA_TYPE = "application/octet-stream";
 
 type CommitProjectRevisionInput = {
   projectId: string;
@@ -54,7 +56,13 @@ function normalizeFiles(files: RuntimeFile[]) {
     if (size > MAX_SOURCE_FILE_BYTES) {
       throw new Error(`${path} exceeds the 1 MB file limit`);
     }
-    return { path, content, size, sha256: sha256(content), mediaType: binary ? "application/octet-stream" : "text/plain" };
+    return {
+      path,
+      content,
+      size,
+      sha256: sha256(content),
+      mediaType: binary ? BINARY_MEDIA_TYPE : "text/plain",
+    };
   });
 
   if (new Set(normalized.map((file) => file.path)).size !== normalized.length) {
@@ -76,26 +84,22 @@ async function uploadMissingProjectFiles(
   projectId: string,
   normalized: NormalizedProjectFile[],
 ) {
-  const hashes = normalized.map((file) => file.sha256);
+  const byHash = new Map(normalized.map((file) => [file.sha256, file]));
   const existingBlobs = await prisma.projectFileBlob.findMany({
-    where: { projectId, sha256: { in: hashes } },
+    where: { projectId, sha256: { in: [...byHash.keys()] } },
     select: { id: true, sha256: true },
   });
   const existingByHash = new Map(
     existingBlobs.map((blob) => [blob.sha256, blob.id]),
   );
 
-  const missingByHash = new Map<string, NormalizedProjectFile>();
-  for (const file of normalized) {
-    if (!existingByHash.has(file.sha256)) {
-      missingByHash.set(file.sha256, file);
-    }
-  }
-  const missing = [...missingByHash.values()];
+  const missing = [...byHash.values()].filter(
+    ({ sha256 }) => !existingByHash.has(sha256),
+  );
 
   await Promise.all(
     missing.map((file) =>
-      putProjectFile(
+      putStoredObject(
         createProjectFileObjectKey(projectId, file.sha256),
         file.content,
         file.mediaType,
@@ -115,6 +119,7 @@ export async function prepareProjectRevision({
   summary = "Updated project",
 }: CommitProjectRevisionInput & { parentRevisionId?: string | null }) {
   const normalized = normalizeFiles(files);
+  const manifest = sourceManifest(normalized);
   const { existingByHash, missing } = await uploadMissingProjectFiles(
     projectId,
     normalized,
@@ -155,35 +160,37 @@ export async function prepareProjectRevision({
       const parentManifest = sourceManifest(
         parent.files.map(({ path, blob }) => ({ path, sha256: blob.sha256 })),
       );
-      if (sourceManifest(normalized) === parentManifest) {
+      if (manifest === parentManifest) {
         await publishProjectHead(tx, projectId, expectedRevisionId, parent.id);
         return { id: parent.id, createdAt: parent.createdAt };
       }
     }
 
     const blobByHash = new Map(existingByHash);
-    await Promise.all(
-      missing.map(async (file) => {
-        const blob = await tx.projectFileBlob.upsert({
-          where: {
-            projectId_sha256: {
-              projectId,
-              sha256: file.sha256,
-            },
-          },
-          update: {},
-          create: {
-            projectId,
-            sha256: file.sha256,
-            objectKey: createProjectFileObjectKey(projectId, file.sha256),
-            size: file.size,
-            mediaType: file.mediaType,
-          },
+    if (missing.length) {
+      const created = await tx.projectFileBlob.createManyAndReturn({
+        data: missing.map((file) => ({
+          projectId,
+          sha256: file.sha256,
+          objectKey: createProjectFileObjectKey(projectId, file.sha256),
+          size: file.size,
+          mediaType: file.mediaType,
+        })),
+        skipDuplicates: true,
+        select: { id: true, sha256: true },
+      });
+      for (const { id, sha256 } of created) blobByHash.set(sha256, id);
+      if (created.length < missing.length) {
+        const concurrentHashes = missing.flatMap(({ sha256 }) =>
+          blobByHash.has(sha256) ? [] : [sha256],
+        );
+        const concurrent = await tx.projectFileBlob.findMany({
+          where: { projectId, sha256: { in: concurrentHashes } },
           select: { id: true, sha256: true },
         });
-        blobByHash.set(blob.sha256, blob.id);
-      }),
-    );
+        for (const { id, sha256 } of concurrent) blobByHash.set(sha256, id);
+      }
+    }
 
     const revision = await tx.projectRevision.create({
       data: {
@@ -282,8 +289,6 @@ export async function getCurrentProjectRevisionId(projectId: string) {
   return project?.currentRevisionId ?? null;
 }
 
-const BINARY_MEDIA_TYPE = "application/octet-stream";
-
 /** The requested revision, or the project's current one. Undefined when the project does not exist. */
 async function resolveRevisionId(projectId: string, revisionId?: string) {
   if (revisionId) return revisionId;
@@ -303,7 +308,14 @@ async function findRevisionFiles(projectId: string, revisionId: string) {
         orderBy: { path: "asc" },
         select: {
           path: true,
-          blob: { select: { objectKey: true, sha256: true, size: true, mediaType: true } },
+          blob: {
+            select: {
+              objectKey: true,
+              sha256: true,
+              size: true,
+              mediaType: true,
+            },
+          },
         },
       },
     },
@@ -313,59 +325,102 @@ async function findRevisionFiles(projectId: string, revisionId: string) {
 }
 
 function readBlob(blob: { objectKey: string; mediaType: string }) {
-  return getProjectFile(blob.objectKey, blob.mediaType === BINARY_MEDIA_TYPE ? "base64" : "utf-8");
+  return getProjectFile(
+    blob.objectKey,
+    blob.mediaType === BINARY_MEDIA_TYPE ? "base64" : "utf-8",
+  );
 }
 
-/** Every file of a revision with its content. A project without a revision has no files. */
-export async function getProjectRevisionFiles(projectId: string, revisionId?: string) {
+/** Return all revision paths and download content for the requested paths, or all files by default. */
+export async function getProjectRevisionFiles(
+  projectId: string,
+  revisionId?: string,
+  contentPaths?: readonly string[],
+) {
   const targetRevisionId = await resolveRevisionId(projectId, revisionId);
   if (targetRevisionId === undefined) throw new Error("Project not found");
-  if (!targetRevisionId) return { revisionId: null, files: [] };
+  if (!targetRevisionId) return { revisionId: null, files: [], paths: [] };
   const revision = await findRevisionFiles(projectId, targetRevisionId);
+  const paths = revision.files.map(({ path }) => path);
+  const entries = contentPaths
+    ? revision.files.filter(({ path }) => contentPaths.includes(path))
+    : revision.files;
+  const contentByKey = new Map<string, ReturnType<typeof readBlob>>();
   const files = await Promise.all(
-    revision.files.map(async ({ path, blob }) => ({
-      path,
-      content: await readBlob(blob),
-      ...(blob.mediaType === BINARY_MEDIA_TYPE ? { encoding: "base64" as const } : {}),
-      size: blob.size,
-      mediaType: blob.mediaType,
-    })),
+    entries.map(async ({ path, blob }) => {
+      let content = contentByKey.get(blob.objectKey);
+      if (!content) {
+        content = readBlob(blob);
+        contentByKey.set(blob.objectKey, content);
+      }
+      return {
+        path,
+        content: await content,
+        ...(blob.mediaType === BINARY_MEDIA_TYPE
+          ? { encoding: "base64" as const }
+          : {}),
+        size: blob.size,
+        mediaType: blob.mediaType,
+      };
+    }),
   );
-  return { revisionId: revision.id, files };
+  return { revisionId: revision.id, files, paths };
 }
 
 /**
  * Paths and content hashes for a revision. Change detection can compare these
  * against a container snapshot without downloading every file from storage.
  */
-export async function getProjectRevisionFileHashes(projectId: string, revisionId?: string) {
+export async function getProjectRevisionFileHashes(
+  projectId: string,
+  revisionId?: string,
+) {
   const targetRevisionId = await resolveRevisionId(projectId, revisionId);
   if (targetRevisionId === undefined) throw new Error("Project not found");
   if (!targetRevisionId) return { revisionId: null, files: [] };
   const revision = await findRevisionFiles(projectId, targetRevisionId);
   return {
     revisionId: revision.id,
-    files: revision.files.map(({ path, blob }) => ({ path, sha256: blob.sha256 })),
+    files: revision.files.map(({ path, blob }) => ({
+      path,
+      sha256: blob.sha256,
+    })),
   };
 }
 
-export async function getProjectRevisionTree(projectId: string, revisionId?: string) {
+export async function getProjectRevisionTree(
+  projectId: string,
+  revisionId?: string,
+) {
   const targetRevisionId = await resolveRevisionId(projectId, revisionId);
-  if (!targetRevisionId) throw new ProjectSourceNotFound("Project revision not found");
+  if (!targetRevisionId)
+    throw new ProjectSourceNotFound("Project revision not found");
   const revision = await findRevisionFiles(projectId, targetRevisionId);
   return {
     revisionId: revision.id,
-    files: revision.files.map(({ path, blob }) => ({ path, size: blob.size, mediaType: blob.mediaType })),
+    files: revision.files.map(({ path, blob }) => ({
+      path,
+      size: blob.size,
+      mediaType: blob.mediaType,
+    })),
   };
 }
 
-export async function getProjectRevisionFile(projectId: string, inputPath: string, revisionId?: string) {
+export async function getProjectRevisionFile(
+  projectId: string,
+  inputPath: string,
+  revisionId?: string,
+) {
   const path = normalizeProjectPath(inputPath);
   const targetRevisionId = await resolveRevisionId(projectId, revisionId);
-  if (!targetRevisionId) throw new ProjectSourceNotFound("Project revision not found");
+  if (!targetRevisionId)
+    throw new ProjectSourceNotFound("Project revision not found");
   const file = await prisma.revisionFile.findFirst({
     where: { revisionId: targetRevisionId, path, revision: { projectId } },
-    select: { path: true, blob: { select: { objectKey: true, size: true, mediaType: true } } },
+    select: {
+      path: true,
+      blob: { select: { objectKey: true, size: true, mediaType: true } },
+    },
   });
   if (!file) throw new ProjectSourceNotFound("Project file not found");
   return {
@@ -377,7 +432,10 @@ export async function getProjectRevisionFile(projectId: string, inputPath: strin
   };
 }
 
-export async function checkoutProjectRevision(projectId: string, revisionId: string) {
+export async function checkoutProjectRevision(
+  projectId: string,
+  revisionId: string,
+) {
   return prisma.$transaction(async (tx) => {
     const project = await tx.project.findUnique({
       where: { id: projectId },
@@ -389,8 +447,14 @@ export async function checkoutProjectRevision(projectId: string, revisionId: str
       where: { id: revisionId, projectId },
       select: { id: true },
     });
-    if (!revision) throw new ProjectSourceNotFound("Project revision not found");
-    await publishProjectHead(tx, projectId, project.currentRevisionId, revisionId);
+    if (!revision)
+      throw new ProjectSourceNotFound("Project revision not found");
+    await publishProjectHead(
+      tx,
+      projectId,
+      project.currentRevisionId,
+      revisionId,
+    );
     await tx.projectContextCheckpoint.deleteMany({ where: { projectId } });
     return revision;
   });

@@ -1,7 +1,11 @@
 import type { FileUIPart } from "ai";
 
-const ASSET_ID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-const ASSET_URL_PATTERN = new RegExp(`^/api/assets/(${ASSET_ID_PATTERN})$`, "i");
+const ASSET_ID_PATTERN =
+  "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const ASSET_URL_PATTERN = new RegExp(
+  `^/api/assets/(${ASSET_ID_PATTERN})$`,
+  "i",
+);
 
 export const IMAGE_FILE_EXTENSIONS = {
   "image/jpeg": "jpg",
@@ -11,6 +15,20 @@ export const IMAGE_FILE_EXTENSIONS = {
   "image/avif": "avif",
   "image/svg+xml": "svg",
 } as const;
+
+/** The image type an image's leading bytes identify. */
+export function sniffImageType(
+  bytes: Uint8Array,
+): "image/jpeg" | "image/png" | "image/gif" | "image/webp" | undefined {
+  const ascii = (start: number, end: number) =>
+    String.fromCharCode(...bytes.subarray(start, end));
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
+    return "image/jpeg";
+  if (ascii(0, 8) === "\x89PNG\r\n\x1a\n") return "image/png";
+  if (ascii(0, 6) === "GIF87a" || ascii(0, 6) === "GIF89a") return "image/gif";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  return undefined;
+}
 
 export function getAssetUrl(assetId: string) {
   return `/api/assets/${assetId}`;
@@ -36,12 +54,13 @@ export const SUPPORTED_CHAT_ATTACHMENT_TYPES = [
 ] as const;
 
 export type SupportedChatAttachmentType =
-  (typeof SUPPORTED_CHAT_ATTACHMENT_TYPES)[number] | string;
+  (typeof SUPPORTED_CHAT_ATTACHMENT_TYPES)[number];
 
-export const CHAT_ATTACHMENT_ACCEPT =
-  SUPPORTED_CHAT_ATTACHMENT_TYPES.join(",");
+export const CHAT_ATTACHMENT_ACCEPT = SUPPORTED_CHAT_ATTACHMENT_TYPES.join(",");
 
-export function isSupportedChatAttachmentType(mediaType: string) {
+export function isSupportedChatAttachmentType(
+  mediaType: string,
+): mediaType is SupportedChatAttachmentType {
   return (SUPPORTED_CHAT_ATTACHMENT_TYPES as readonly string[]).includes(
     mediaType,
   );

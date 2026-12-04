@@ -11,79 +11,56 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
   type SupportedChatAttachmentType,
   IMAGE_FILE_EXTENSIONS,
+  isSupportedChatAttachmentType,
+  sniffImageType,
 } from "@/lib/assets";
 
 const UPLOAD_URL_TTL_SECONDS = 5 * 60;
 const DOWNLOAD_URL_TTL_SECONDS = 24 * 60 * 60;
 
-const FILE_EXTENSIONS: Record<SupportedChatAttachmentType, string> = {
-  ...IMAGE_FILE_EXTENSIONS,
-  "text/plain": "txt",
-};
-
-type StorageConfig = {
-  bucket: string;
-  endpoint: string;
-  region: string;
-  accessKeyId: string;
-  secretAccessKey: string;
-};
+const FILE_EXTENSIONS = { ...IMAGE_FILE_EXTENSIONS, "text/plain": "txt" };
 
 const globalForStorage = globalThis as typeof globalThis & {
-  bloomStorageClient?: S3Client;
+  bloomStorage?: { bucket: string; client: S3Client };
 };
 
-function getStorageConfig(): StorageConfig {
-  const config = {
-    bucket: process.env.S3_BUCKET ?? "project-assets",
-    endpoint: process.env.S3_ENDPOINT,
-    region: process.env.S3_REGION ?? "us-east-1",
-    accessKeyId: process.env.S3_ACCESS_KEY_ID,
-    secretAccessKey: process.env.S3_SECRET_ACCESS_KEY,
-  };
+function storage() {
+  if (globalForStorage.bloomStorage) return globalForStorage.bloomStorage;
 
-  const missing = Object.entries(config).reduce<string[]>(
-    (keys, [key, value]) => {
-      if (!value) keys.push(key);
-      return keys;
-    },
-    [],
-  );
-
-  if (missing.length > 0) {
+  const {
+    S3_BUCKET: bucket = "project-assets",
+    S3_ENDPOINT: endpoint,
+    S3_REGION: region = "us-east-1",
+    S3_ACCESS_KEY_ID: accessKeyId,
+    S3_SECRET_ACCESS_KEY: secretAccessKey,
+  } = process.env;
+  if (!bucket || !endpoint || !region || !accessKeyId || !secretAccessKey) {
+    const missing = Object.entries({
+      S3_BUCKET: bucket,
+      S3_ENDPOINT: endpoint,
+      S3_REGION: region,
+      S3_ACCESS_KEY_ID: accessKeyId,
+      S3_SECRET_ACCESS_KEY: secretAccessKey,
+    }).flatMap(([key, value]) => (value ? [] : [key]));
     throw new Error(
       `Missing object storage configuration: ${missing.join(", ")}`,
     );
   }
 
-  return config as StorageConfig;
-}
-
-function getStorageClient() {
-  if (globalForStorage.bloomStorageClient) {
-    return globalForStorage.bloomStorageClient;
-  }
-
-  const config = getStorageConfig();
   const client = new S3Client({
-    endpoint: config.endpoint,
-    region: config.region,
+    endpoint,
+    region,
     forcePathStyle: true,
     requestChecksumCalculation: "WHEN_REQUIRED",
-    credentials: {
-      accessKeyId: config.accessKeyId,
-      secretAccessKey: config.secretAccessKey,
-    },
+    credentials: { accessKeyId, secretAccessKey },
   });
-
-  globalForStorage.bloomStorageClient = client;
-  return client;
+  return (globalForStorage.bloomStorage = { bucket, client });
 }
 
 export function createAssetObjectKey(
   projectId: string,
   assetId: string,
-  mediaType: SupportedChatAttachmentType,
+  mediaType: keyof typeof FILE_EXTENSIONS,
 ) {
   return `${projectId}/${assetId}.${FILE_EXTENSIONS[mediaType]}`;
 }
@@ -93,10 +70,10 @@ export async function createAssetUploadUrl(
   mediaType: SupportedChatAttachmentType,
   size: number,
 ) {
-  const { bucket } = getStorageConfig();
+  const { bucket, client } = storage();
 
   return getSignedUrl(
-    getStorageClient(),
+    client,
     new PutObjectCommand({
       Bucket: bucket,
       Key: objectKey,
@@ -107,10 +84,12 @@ export async function createAssetUploadUrl(
   );
 }
 
-export async function createAssetDownloadUrl(objectKey: string): Promise<string> {
-  const { bucket } = getStorageConfig();
+export async function createAssetDownloadUrl(
+  objectKey: string,
+): Promise<string> {
+  const { bucket, client } = storage();
   return getSignedUrl(
-    getStorageClient(),
+    client,
     new GetObjectCommand({
       Bucket: bucket,
       Key: objectKey,
@@ -119,37 +98,17 @@ export async function createAssetDownloadUrl(objectKey: string): Promise<string>
   );
 }
 
-export async function putAssetObject(
-  objectKey: string,
-  mediaType: SupportedChatAttachmentType,
-  bytes: Uint8Array,
-) {
-  const { bucket } = getStorageConfig();
-  await getStorageClient().send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: objectKey,
-      Body: bytes,
-      ContentType: mediaType,
-      ContentLength: bytes.byteLength,
-    }),
-  );
-}
-
-export function createProjectFileObjectKey(
-  projectId: string,
-  sha256: string,
-) {
+export function createProjectFileObjectKey(projectId: string, sha256: string) {
   return `project-files/${projectId}/blobs/${sha256}`;
 }
 
-export async function putProjectFile(
+export async function putStoredObject(
   objectKey: string,
   content: string | Uint8Array,
-  mediaType = "text/plain; charset=utf-8",
+  mediaType: string,
 ) {
-  const { bucket } = getStorageConfig();
-  await getStorageClient().send(
+  const { bucket, client } = storage();
+  await client.send(
     new PutObjectCommand({
       Bucket: bucket,
       Key: objectKey,
@@ -160,64 +119,29 @@ export async function putProjectFile(
   );
 }
 
-export async function getProjectFile(objectKey: string, encoding: "utf-8" | "base64" = "utf-8") {
-  const { bucket } = getStorageConfig();
-  const object = await getStorageClient().send(
-    new GetObjectCommand({
-      Bucket: bucket,
-      Key: objectKey,
-    }),
+async function getObjectBody(objectKey: string, range?: string) {
+  const { bucket, client } = storage();
+  const { Body } = await client.send(
+    new GetObjectCommand({ Bucket: bucket, Key: objectKey, Range: range }),
   );
-
-  if (!object.Body) {
-    throw new Error("Project file has no content");
-  }
-
-  return object.Body.transformToString(encoding);
+  return Body;
 }
 
-function hasExpectedImageSignature(
-  bytes: Uint8Array,
-  mediaType: SupportedChatAttachmentType,
+export async function getProjectFile(
+  objectKey: string,
+  encoding: "utf-8" | "base64" = "utf-8",
 ) {
-  switch (mediaType) {
-    case "image/jpeg":
-      return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    case "image/png":
-      return (
-        bytes[0] === 0x89 &&
-        bytes[1] === 0x50 &&
-        bytes[2] === 0x4e &&
-        bytes[3] === 0x47 &&
-        bytes[4] === 0x0d &&
-        bytes[5] === 0x0a &&
-        bytes[6] === 0x1a &&
-        bytes[7] === 0x0a
-      );
-    case "image/gif": {
-      const signature = String.fromCharCode(...bytes.slice(0, 6));
-      return signature === "GIF87a" || signature === "GIF89a";
-    }
-    case "image/webp":
-      return (
-        String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" &&
-        String.fromCharCode(...bytes.slice(8, 12)) === "WEBP"
-      );
-    case "image/avif":
-      return String.fromCharCode(...bytes.slice(4, 12)).includes("ftypavif");
-    case "image/svg+xml": {
-      const prefix = new TextDecoder().decode(bytes.slice(0, 512));
-      return /^(?:\uFEFF|\s)*(?:<\?xml[\s\S]*?\?>\s*)?<svg\b/i.test(prefix);
-    }
-  }
+  const body = await getObjectBody(objectKey);
+  if (!body) throw new Error("Project file has no content");
+  return body.transformToString(encoding);
 }
 
 export async function validateStoredAttachment(
   objectKey: string,
-  expectedMediaType: SupportedChatAttachmentType,
+  expectedMediaType: string,
 ) {
-  const { bucket } = getStorageConfig();
-  const client = getStorageClient();
+  if (!isSupportedChatAttachmentType(expectedMediaType)) return null;
+  const { bucket, client } = storage();
   const head = await client.send(
     new HeadObjectCommand({
       Bucket: bucket,
@@ -235,16 +159,10 @@ export async function validateStoredAttachment(
     return { size };
   }
 
-  const object = await client.send(
-    new GetObjectCommand({
-      Bucket: bucket,
-      Key: objectKey,
-      Range: "bytes=0-15",
-    }),
-  );
-  const bytes = await object.Body?.transformToByteArray();
+  const body = await getObjectBody(objectKey, "bytes=0-15");
+  const bytes = await body?.transformToByteArray();
 
-  if (!bytes || !hasExpectedImageSignature(bytes, expectedMediaType)) {
+  if (!bytes || sniffImageType(bytes) !== expectedMediaType) {
     return null;
   }
 
@@ -254,8 +172,7 @@ export async function validateStoredAttachment(
 export async function deleteStoredObjects(objectKeys: string[]) {
   if (objectKeys.length === 0) return;
 
-  const { bucket } = getStorageConfig();
-  const client = getStorageClient();
+  const { bucket, client } = storage();
 
   const batches: string[][] = [];
   for (let index = 0; index < objectKeys.length; index += 1000) {
@@ -284,18 +201,7 @@ export async function deleteStoredObjects(objectKeys: string[]) {
 }
 
 export async function getAssetObjectBytes(objectKey: string) {
-  const { bucket } = getStorageConfig();
-
-  const object = await getStorageClient().send(
-    new GetObjectCommand({
-      Bucket: bucket,
-      Key: objectKey,
-    }),
-  );
-
-  if (!object.Body) {
-    throw new Error("Stored asset has no content");
-  }
-
-  return object.Body.transformToByteArray();
+  const body = await getObjectBody(objectKey);
+  if (!body) throw new Error("Stored asset has no content");
+  return body.transformToByteArray();
 }

@@ -4,6 +4,7 @@ import { generateProjectImage } from "@/ai/image-generation";
 import { requestText } from "@/ai/request-text";
 import type { ToolParams } from "@/ai/tools";
 import { studyPrompt, type DesignDirection } from "@/ai/design/direction";
+import { IMAGE_FILE_EXTENSIONS } from "@/lib/assets";
 import { storeGeneratedImageAsset } from "@/ai/generated-assets.server";
 
 /** Images attached to the user's latest message: artwork and branding the study has to respect. */
@@ -36,10 +37,11 @@ export async function renderDesignStudy(
       aspectRatio: "16:9",
       abortSignal: signal,
     }, 0, logger);
+    if (!Object.hasOwn(IMAGE_FILE_EXTENSIONS, image.mediaType)) return null;
     const asset = await storeGeneratedImageAsset({
       projectId,
       filename: "design-study." + image.mediaType.split("/")[1],
-      mediaType: image.mediaType,
+      mediaType: image.mediaType as keyof typeof IMAGE_FILE_EXTENSIONS,
       bytes: image.uint8Array,
     });
     return asset.url;

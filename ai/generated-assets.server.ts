@@ -8,14 +8,13 @@ import {
   getAssetUrl,
   IMAGE_FILE_EXTENSIONS,
   MAX_CHAT_ATTACHMENT_SIZE,
-  type SupportedChatAttachmentType,
 } from "@/lib/assets";
 import prisma from "@/lib/prisma";
 import {
   createAssetObjectKey,
   deleteStoredObjects,
   getAssetObjectBytes,
-  putAssetObject,
+  putStoredObject,
 } from "@/lib/storage";
 
 const PROJECT_GENERATED_ASSET_DIRECTORY = "bloom-generated-assets";
@@ -43,7 +42,7 @@ function generatedProjectAssetPaths(
 type GeneratedImageInput = {
   projectId: string;
   filename: string;
-  mediaType: SupportedChatAttachmentType;
+  mediaType: ProjectGeneratedImageMediaType;
   bytes: Uint8Array;
   cacheKey?: string;
 };
@@ -61,7 +60,7 @@ export async function storeGeneratedImageAsset({
 
   const id = randomUUID();
   const objectKey = createAssetObjectKey(projectId, id, mediaType);
-  await putAssetObject(objectKey, mediaType, bytes);
+  await putStoredObject(objectKey, bytes, mediaType);
 
   try {
     await prisma.asset.create({
