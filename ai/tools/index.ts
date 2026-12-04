@@ -53,3 +53,10 @@ export function tools(ctx: ToolParams) {
 }
 
 export type ToolSet = InferUITools<ReturnType<typeof tools>>;
+
+/** Stores an image a tool made so the model reads it by reference, like any other attachment. */
+export type StoreImage = (
+  bytes: Uint8Array,
+  filename: string,
+  mediaType: "image/png" | "image/webp",
+) => Promise<{ assetId: string; url: string }>;
