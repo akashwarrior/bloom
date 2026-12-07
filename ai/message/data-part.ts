@@ -33,7 +33,7 @@ const fileChangesSchema = z.object({
 
 export const dataPartSchemas = {
   run: z.object({ id: z.uuid(), requestId: z.uuid(), branch: chatBranchSchema.optional() }),
-  activity: z.object({ runId: z.uuid(), startedAt: z.number(), finishedAt: z.number().nullable() }),
+  activity: z.object({ runId: z.uuid(), startedAt: z.number(), finishedAt: z.number().nullable(), hasDetails: z.boolean().optional() }),
   "context-usage": z.object({
     used: z.number(),
     limit: z.number(),
