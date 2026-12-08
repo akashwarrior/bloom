@@ -1,5 +1,7 @@
-import { AuthForm } from "@/components/auth-form";
+import { AuthScreen } from "@/components/auth-form";
 
-export default function LoginPage() {
-  return <AuthForm type="login" />;
+export const metadata = { title: "Log in · Bloom" };
+
+export default function Page() {
+  return <AuthScreen mode="login" />;
 }
