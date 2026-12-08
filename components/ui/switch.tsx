@@ -1,14 +1,14 @@
-"use client"
+"use client";
 
-import { Switch as SwitchPrimitive } from "@base-ui/react/switch"
-import { cn } from "@/lib/utils"
+import { Switch as SwitchPrimitive } from "@base-ui/react/switch";
+import { cn } from "@/lib/utils";
 
 function Switch({
   className,
   size = "default",
   ...props
 }: SwitchPrimitive.Root.Props & {
-  size?: "sm" | "default"
+  size?: "sm" | "default";
 }) {
   return (
     <SwitchPrimitive.Root
@@ -21,7 +21,7 @@ function Switch({
         "data-[size=sm]:h-5 data-[size=sm]:w-9 data-[size=sm]:p-[3px]",
         // Standard Colors
         "data-checked:bg-primary data-unchecked:bg-input dark:data-unchecked:bg-input/80",
-        className
+        className,
       )}
       {...props}
     >
@@ -38,11 +38,11 @@ function Switch({
           "group-data-[size=sm]/switch:data-checked:translate-x-4",
           "group-data-[size=sm]/switch:data-unchecked:translate-x-0",
           // Standard Colors
-          "dark:data-checked:bg-primary-foreground dark:data-unchecked:bg-foreground"
+          "dark:data-checked:bg-primary-foreground dark:data-unchecked:bg-foreground",
         )}
       />
     </SwitchPrimitive.Root>
-  )
+  );
 }
 
-export { Switch }
+export { Switch };
