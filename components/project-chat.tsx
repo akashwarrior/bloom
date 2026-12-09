@@ -91,8 +91,6 @@ import {
 import ChatSessionErrorBoundary from "./chat-session-error-boundary";
 import {
   PromptInputAddButton,
-  PromptInputContextUsage,
-  PromptInputMeta,
   PromptInputMeter,
 } from "@/components/prompt-input/prompt-controls";
 import { PromptInputDictation } from "@/components/prompt-input/prompt-dictation";
@@ -199,17 +197,6 @@ function parseChatError(error: Error): { message: string; code?: string } {
     // Not a JSON error body.
   }
   return { message: error.message || "Chat request failed" };
-}
-
-function latestContextUsage(messages: ProjectChatMessage[]) {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    if (messages[index].role !== "assistant") continue;
-    const part = messages[index].parts.findLast(
-      (part) => part.type === "data-context-usage",
-    );
-    if (part) return part.data;
-  }
-  return undefined;
 }
 
 function ProjectChatSession({
@@ -329,8 +316,6 @@ function ProjectChatSession({
     };
   }, [setMessages]);
 
-  // Only completed steps persist usage. Pre-step estimates can carry a previous step's breakdown.
-  const usage = latestContextUsage(messages);
   const streaming = status === "streaming" || status === "submitted";
 
   const reconcile = useCallback(
@@ -684,9 +669,6 @@ function ProjectChatSession({
               <PromptInputSubmit />
             </PromptInputActions>
           </PromptInputBody>
-          <PromptInputMeta>
-            <PromptInputContextUsage usage={usage} />
-          </PromptInputMeta>
         </PromptInput>
       </div>
     </>

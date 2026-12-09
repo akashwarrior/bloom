@@ -1,97 +1,44 @@
 "use client";
 
-import {
-  getAssetIdFromUrl,
-  type ChatFilePart,
-} from "@/lib/assets";
+import { z } from "zod";
 
-type PreparedAsset = {
-  id: string;
-  uploadUrl: string;
-  headers: Record<string, string>;
-};
+import { getAssetIdFromUrl, type ChatFilePart } from "@/lib/assets";
 
-export type UploadProjectAssetsOptions = {
+const preparedUploadSchema = z.object({
+  assets: z.array(
+    z.object({
+      id: z.string(),
+      uploadUrl: z.string().refine((url) => URL.canParse(url)),
+      headers: z.record(z.string(), z.string()),
+    }),
+  ),
+});
+
+const finalizedUploadSchema = z.object({
+  files: z.array(
+    z.object({
+      type: z.literal("file"),
+      filename: z.string(),
+      mediaType: z.string(),
+      url: z.string(),
+      size: z.number().nonnegative().optional(),
+    }),
+  ),
+});
+
+type UploadProjectAssetsOptions = {
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
 };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function isStringRecord(value: unknown): value is Record<string, string> {
-  return (
-    isObject(value) &&
-    Object.values(value).every((entry) => typeof entry === "string")
-  );
-}
-
-function parsePreparedAssets(value: unknown): PreparedAsset[] | null {
-  if (!isObject(value) || !Array.isArray(value.assets)) return null;
-
-  const assets: PreparedAsset[] = [];
-  for (const asset of value.assets) {
-    if (
-      !isObject(asset) ||
-      typeof asset.id !== "string" ||
-      typeof asset.uploadUrl !== "string" ||
-      !URL.canParse(asset.uploadUrl) ||
-      !isStringRecord(asset.headers)
-    ) {
-      return null;
-    }
-
-    assets.push({
-      id: asset.id,
-      uploadUrl: asset.uploadUrl,
-      headers: asset.headers,
-    });
+async function discardAsset(projectId: string, assetId: string) {
+  const response = await fetch(`/api/projects/${projectId}/assets/${assetId}`, {
+    method: "DELETE",
+    keepalive: true,
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error("Failed to discard attachment");
   }
-
-  return assets;
-}
-
-function parseFileParts(value: unknown): ChatFilePart[] | null {
-  if (!isObject(value) || !Array.isArray(value.files)) return null;
-
-  const files: ChatFilePart[] = [];
-  for (const file of value.files) {
-    if (
-      !isObject(file) ||
-      file.type !== "file" ||
-      typeof file.filename !== "string" ||
-      typeof file.mediaType !== "string" ||
-      typeof file.url !== "string" ||
-      (file.size !== undefined &&
-        (typeof file.size !== "number" ||
-          !Number.isFinite(file.size) ||
-          file.size < 0))
-    ) {
-      return null;
-    }
-
-    files.push({
-      type: "file",
-      filename: file.filename,
-      mediaType: file.mediaType,
-      url: file.url,
-      ...(typeof file.size === "number" ? { size: file.size } : {}),
-    });
-  }
-
-  return files;
-}
-
-async function discardAssetIds(projectId: string, assetIds: string[]) {
-  await Promise.allSettled(
-    assetIds.map((assetId) =>
-      fetch(`/api/projects/${projectId}/assets/${assetId}`, {
-        method: "DELETE",
-        keepalive: true,
-      }),
-    ),
-  );
 }
 
 function uploadWithProgress(
@@ -113,9 +60,7 @@ function uploadWithProgress(
     };
     const abort = () => {
       request.abort();
-      finish(() =>
-        reject(new DOMException("Upload aborted", "AbortError")),
-      );
+      finish(() => reject(new DOMException("Upload aborted", "AbortError")));
     };
 
     request.open("PUT", url);
@@ -139,15 +84,11 @@ function uploadWithProgress(
       finish(() => reject(new Error("Failed to upload attachments")));
     };
     request.onabort = () => {
-      finish(() =>
-        reject(new DOMException("Upload aborted", "AbortError")),
-      );
+      finish(() => reject(new DOMException("Upload aborted", "AbortError")));
     };
 
     if (signal?.aborted) {
-      finish(() =>
-        reject(new DOMException("Upload aborted", "AbortError")),
-      );
+      finish(() => reject(new DOMException("Upload aborted", "AbortError")));
       return;
     }
 
@@ -161,19 +102,7 @@ export async function discardProjectAsset(
   file: ChatFilePart,
 ) {
   const assetId = getAssetIdFromUrl(file.url);
-  if (!assetId) return;
-
-  const response = await fetch(
-    `/api/projects/${projectId}/assets/${assetId}`,
-    {
-      method: "DELETE",
-      keepalive: true,
-    },
-  );
-
-  if (!response.ok && response.status !== 404) {
-    throw new Error("Failed to discard attachment");
-  }
+  if (assetId) await discardAsset(projectId, assetId);
 }
 
 export async function uploadProjectAssets(
@@ -198,14 +127,15 @@ export async function uploadProjectAssets(
     throw new Error("Failed to prepare attachments");
   }
 
-  const preparedAssets = parsePreparedAssets(
+  const prepared = preparedUploadSchema.safeParse(
     await createResponse.json().catch(() => undefined),
   );
-  if (!preparedAssets || preparedAssets.length !== files.length) {
+  if (!prepared.success) {
     throw new Error("Invalid attachment upload response");
   }
 
-  const assetIds = preparedAssets.map((asset) => asset.id);
+  const { assets } = prepared.data;
+  const assetIds = assets.map(({ id }) => id);
   const loadedBytes = files.map(() => 0);
   const totalBytes = files.reduce((total, file) => total + file.size, 0);
   const reportProgress = () => {
@@ -216,8 +146,10 @@ export async function uploadProjectAssets(
   let completed = false;
 
   try {
+    if (assets.length !== files.length)
+      throw new Error("Invalid attachment upload response");
     const uploadResults = await Promise.allSettled(
-      preparedAssets.map((asset, index) =>
+      assets.map((asset, index) =>
         uploadWithProgress(
           asset.uploadUrl,
           asset.headers,
@@ -235,29 +167,25 @@ export async function uploadProjectAssets(
       throw new Error("Failed to upload attachments");
     }
 
-    const finalizeResponse = await fetch(
-      `/api/projects/${projectId}/assets`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ assetIds }),
-        signal,
-      },
-    );
+    const finalizeResponse = await fetch(`/api/projects/${projectId}/assets`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ assetIds }),
+      signal,
+    });
 
     if (!finalizeResponse.ok) {
       throw new Error("Failed to finalize attachments");
     }
 
-    const finalizedFiles = parseFileParts(
+    const finalized = finalizedUploadSchema.safeParse(
       await finalizeResponse.json().catch(() => undefined),
     );
     if (
-      !finalizedFiles ||
-      finalizedFiles.length !== files.length ||
-      finalizedFiles.some(
-        (file, index) =>
-          getAssetIdFromUrl(file.url) !== preparedAssets[index].id,
+      !finalized.success ||
+      finalized.data.files.length !== files.length ||
+      finalized.data.files.some(
+        (file, index) => getAssetIdFromUrl(file.url) !== assets[index].id,
       )
     ) {
       throw new Error("Invalid finalized attachment response");
@@ -265,10 +193,12 @@ export async function uploadProjectAssets(
 
     onProgress?.(100);
     completed = true;
-    return finalizedFiles;
+    return finalized.data.files;
   } finally {
     if (!completed) {
-      await discardAssetIds(projectId, assetIds);
+      await Promise.allSettled(
+        assetIds.map((id) => discardAsset(projectId, id)),
+      );
     }
   }
 }

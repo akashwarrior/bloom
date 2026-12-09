@@ -65,24 +65,3 @@ export function isSupportedChatAttachmentType(
     mediaType,
   );
 }
-
-export function getDataUrlSize(url: string): number | undefined {
-  if (!url.startsWith("data:")) return undefined;
-
-  const commaIndex = url.indexOf(",");
-  if (commaIndex === -1) return undefined;
-
-  const metadata = url.slice(0, commaIndex);
-  const data = url.slice(commaIndex + 1);
-
-  if (metadata.endsWith(";base64")) {
-    const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
-    return Math.floor((data.length * 3) / 4) - padding;
-  }
-
-  try {
-    return new TextEncoder().encode(decodeURIComponent(data)).byteLength;
-  } catch {
-    return undefined;
-  }
-}
