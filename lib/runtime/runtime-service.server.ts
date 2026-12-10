@@ -9,21 +9,23 @@ import {
   getProjectRevisionFiles,
 } from "@/lib/projects/source.server";
 import { workspaceOwner } from "@/lib/runtime/workspace-owner.server";
+import { containerNameFor } from "@/lib/runtime/container-slot.server";
 import { container as localContainer } from "@/lib/runtime/local-container-runtime.server";
 import { vercelSandboxRuntime } from "@/lib/runtime/vercel-sandbox-runtime.server";
 import { usesVercelSandbox } from "@/lib/runtime/provider";
-import type {
-  RuntimeCommandInput,
-  RuntimeFile,
-  RuntimeState,
+import {
+  emptyRuntimeState,
+  type RuntimeCommandInput,
+  type RuntimeFile,
+  type RuntimeState,
 } from "@/lib/runtime/protocol";
-import { RUNTIME_EXECUTABLES } from "@/lib/runtime/protocol";
-import { assertForegroundCommand } from "@/lib/runtime/command-policy";
+import { prepareRuntimeCommand } from "@/lib/runtime/command-policy";
 import {
   SourceFiles,
   normalizeGlob,
   assertSafeRegex,
   isModelVisiblePath,
+  listSourceFiles,
   changedSourcePathsByHash,
   type AtomicFileChange,
   type CodeSearchInput,
@@ -36,19 +38,30 @@ import {
   unavailableTypeScriptValidation,
 } from "@/lib/runtime/typecheck-diagnostics";
 import { generatedProjectRuntimeFiles } from "@/ai/generated-assets.server";
+import { changedFiles } from "@/lib/runtime/workspace-files.server";
 
 const runtime = usesVercelSandbox ? vercelSandboxRuntime : localContainer;
 
+type PreparedWorkspace = { projectId: string; revisionId: string | null };
 const local = globalThis as typeof globalThis & {
-  bloomPreparedWorkspace?: { projectId: string; revisionId: string | null };
+  bloomPreparedWorkspaces?: Map<string, PreparedWorkspace>;
 };
+const preparedWorkspaces = (local.bloomPreparedWorkspaces ??= new Map());
 
-export async function markRuntimeRevision(projectId: string, revisionId: string | null) {
+export async function markRuntimeRevision(
+  projectId: string,
+  revisionId: string | null,
+) {
   if (usesVercelSandbox) {
-    await vercelSandboxRuntime.markRevision(projectId, revisionId).catch(console.error);
+    await vercelSandboxRuntime
+      .markRevision(projectId, revisionId)
+      .catch(console.error);
     return;
   }
-  local.bloomPreparedWorkspace = { projectId, revisionId };
+  preparedWorkspaces.set(containerNameFor(projectId), {
+    projectId,
+    revisionId,
+  });
 }
 
 export async function removeProjectRuntime(projectId: string) {
@@ -56,8 +69,9 @@ export async function removeProjectRuntime(projectId: string) {
 }
 
 export function clearRuntimeRevision(projectId: string) {
-  if (local.bloomPreparedWorkspace?.projectId === projectId) {
-    delete local.bloomPreparedWorkspace;
+  const containerName = containerNameFor(projectId);
+  if (preparedWorkspaces.get(containerName)?.projectId === projectId) {
+    preparedWorkspaces.delete(containerName);
   }
 }
 
@@ -69,40 +83,63 @@ export async function prepareProjectRuntime(
   signal?: AbortSignal,
 ) {
   const revision = input ?? {
-    revisionId: (await prisma.project.findUniqueOrThrow({
-      where: { id: projectId },
-      select: { currentRevisionId: true },
-    })).currentRevisionId,
+    revisionId: (
+      await prisma.project.findUniqueOrThrow({
+        where: { id: projectId },
+        select: { currentRevisionId: true },
+      })
+    ).currentRevisionId,
   };
-  const prepared = local.bloomPreparedWorkspace;
-  if (!usesVercelSandbox && prepared?.projectId === projectId && prepared.revisionId === revision.revisionId) {
+  const containerName = containerNameFor(projectId);
+  const prepared = preparedWorkspaces.get(containerName);
+  if (
+    !usesVercelSandbox &&
+    prepared?.projectId === projectId &&
+    prepared.revisionId === revision.revisionId
+  ) {
     const existing = await runtime.getState(projectId, signal, false);
-    if (existing.status === "ready") return { ...existing, revisionId: prepared.revisionId };
+    if (existing.status === "ready")
+      return { ...existing, revisionId: prepared.revisionId };
   }
 
-  delete local.bloomPreparedWorkspace;
+  preparedWorkspaces.delete(containerName);
   const [files, assets] = await Promise.all([
-    input?.files ?? (revision.revisionId
-      ? getProjectRevisionFiles(projectId, revision.revisionId).then((source) => source.files)
-      : []),
+    input?.files ??
+      (revision.revisionId
+        ? getProjectRevisionFiles(projectId, revision.revisionId).then(
+            (source) => source.files,
+          )
+        : []),
     generatedProjectRuntimeFiles(projectId),
   ]);
-  const state = await runtime.ensure({ projectId, revisionId: revision.revisionId, files, assets }, signal);
-  if (!usesVercelSandbox) await markRuntimeRevision(projectId, revision.revisionId);
+  const state = await runtime.ensure(
+    { projectId, revisionId: revision.revisionId, files, assets },
+    signal,
+  );
+  if (!usesVercelSandbox)
+    await markRuntimeRevision(projectId, revision.revisionId);
   return state;
 }
 
-export function reloadCommittedRuntime(projectId: string, workspaceSignal?: AbortSignal) {
+export function reloadCommittedRuntime(
+  projectId: string,
+  workspaceSignal?: AbortSignal,
+) {
   clearRuntimeRevision(projectId);
   const timeout = AbortSignal.timeout(120_000);
-  return prepareProjectRuntime(projectId, undefined, workspaceSignal ? AbortSignal.any([timeout, workspaceSignal]) : timeout);
+  return prepareProjectRuntime(
+    projectId,
+    undefined,
+    workspaceSignal ? AbortSignal.any([timeout, workspaceSignal]) : timeout,
+  );
 }
 
 export async function captureProjectSourceSnapshot(
   projectId: string,
   signal?: AbortSignal,
+  paths?: string[],
 ) {
-  return runtime.snapshot(projectId, signal, "capture");
+  return runtime.snapshot(projectId, signal, "capture", { paths });
 }
 
 /**
@@ -173,10 +210,12 @@ export async function listProjectFiles(
   input: FileListInput,
   signal?: AbortSignal,
 ) {
+  const patterns = input.patterns.map(normalizeGlob);
+  const exclude = input.exclude?.map(normalizeGlob);
   const files = await runtime.snapshot(projectId, signal, "metadata", {
-    globs: input.patterns.map(normalizeGlob),
+    globs: patterns,
   });
-  return new SourceFiles(files, { metadataOnly: true }).list(input);
+  return listSourceFiles(files, { ...input, patterns, exclude });
 }
 
 export async function readProjectFiles(
@@ -184,13 +223,9 @@ export async function readProjectFiles(
   input: FileReadInput[],
   signal?: AbortSignal,
 ) {
-  const paths = input.flatMap(({ path }) => {
-    try {
-      return [normalizeProjectPath(path)];
-    } catch {
-      return [];
-    }
-  });
+  const paths = input
+    .map(({ path }) => normalizeProjectPath(path))
+    .filter(isModelVisiblePath);
   const files = await runtime.snapshot(projectId, signal, "full", { paths });
   return new SourceFiles(files).readBounded(input);
 }
@@ -208,32 +243,22 @@ export async function searchProjectFiles(
   return runtime.search(projectId, { ...input, globs }, signal);
 }
 
-function changedDigests(
-  hashes: { path: string; sha256: string }[],
-  files: RuntimeFile[],
+export async function changedWorkspacePaths(
+  projectId: string,
+  revisionId: string,
+  signal?: AbortSignal,
 ) {
-  const current = new Map(files.map(({ path, content }) => [path, content]));
-  const previous = new Map(hashes.map(({ path, sha256 }) => [path, sha256]));
-  return [...new Set([...current.keys(), ...previous.keys()])]
-    .filter((path) => current.get(path) !== previous.get(path)).sort();
-}
-
-export async function changedWorkspacePaths(projectId: string, revisionId: string, signal?: AbortSignal) {
   const [base, files] = await Promise.all([
     getProjectRevisionFileHashes(projectId, revisionId),
     runtime.snapshot(projectId, signal, "digest"),
   ]);
-  return changedDigests(base.files, files);
-}
-
-export async function exploreProjectFiles(projectId: string, signal?: AbortSignal) {
-  const [base, files, contents] = await Promise.all([
-    getProjectRevisionFileHashes(projectId),
-    runtime.snapshot(projectId, signal, "digest"),
-    runtime.snapshot(projectId, signal, "full", { paths: ["package.json"] }),
-  ]);
-  const manifest = files.map(({ path }) => contents.find((file) => file.path === path) ?? { path, content: "" });
-  return new SourceFiles(manifest).inspectStructured(base.revisionId ? changedDigests(base.files, files) : []);
+  const previous = base.files.map(({ path, sha256 }) => ({
+    path,
+    content: sha256,
+  }));
+  return changedFiles(previous, files)
+    .map(({ path }) => path)
+    .sort();
 }
 
 /**
@@ -254,16 +279,15 @@ async function runTypeCheck(
   changedPaths: string[],
   signal: AbortSignal,
 ) {
-  const typecheckablePaths = changedPaths.filter((path) =>
-    /\.(?:[cm]?[jt]sx?)$/i.test(path),
-  );
-
-  if (typecheckablePaths.length === 0) return skippedTypeScriptValidation();
+  if (!changedPaths.some((path) => /\.(?:[cm]?[jt]sx?)$/i.test(path))) {
+    return skippedTypeScriptValidation();
+  }
   return runProjectTypeCheck(projectId, signal);
 }
 
 /** Runs typegen then a full `tsc --noEmit`, regardless of which paths changed. */
 async function runProjectTypeCheck(projectId: string, signal: AbortSignal) {
+  const options = { trackChanges: false };
   try {
     const typegenResult = await runtime.runCommand(
       projectId,
@@ -274,16 +298,13 @@ async function runProjectTypeCheck(projectId: string, signal: AbortSignal) {
         timeoutMs: 90_000,
       },
       signal,
+      options,
     );
-    if (typegenResult.exitCode !== 0) {
+    if (typegenResult.exitCode !== 0 || typegenResult.timedOut) {
       return summarizeTypeScriptValidation(typegenResult);
     }
     return summarizeTypeScriptValidation(
-      await runtime.runCommand(
-        projectId,
-        typeCheckCommand,
-        signal,
-      ),
+      await runtime.runCommand(projectId, typeCheckCommand, signal, options),
     );
   } catch (error) {
     return unavailableTypeScriptValidation(error);
@@ -307,57 +328,59 @@ export async function applyProjectChanges(
   },
 ) {
   const paths = changes.map(({ path }) => normalizeProjectPath(path));
-  const before = await runtime.snapshot(projectId, options?.signal, "capture", { paths });
+  const before = await runtime.snapshot(projectId, options?.signal, "capture", {
+    paths,
+  });
   if (before.some((file) => file.encoding === "base64")) {
     throw new Error("Source editing requires text files");
   }
   const files = new SourceFiles(before);
   const result = files.applyAtomic(changes);
-  const after = files.toSourceFiles();
-  const changed = new Set(result.changedPaths);
   const beforeByPath = new Map(before.map((file) => [file.path, file.content]));
-  const afterByPath = new Map(after.map((file) => [file.path, file.content]));
+  const afterByPath = new Map(
+    files.toSourceFiles().map((file) => [file.path, file.content]),
+  );
+  const contents = result.changedPaths.map((path) => ({
+    path,
+    before: beforeByPath.get(path) ?? null,
+    after: afterByPath.get(path) ?? null,
+  }));
+  const timeout = AbortSignal.timeout(300_000);
   const operationSignal = options?.signal
-    ? AbortSignal.any([options.signal, AbortSignal.timeout(300_000)])
-    : AbortSignal.timeout(300_000);
+    ? AbortSignal.any([options.signal, timeout])
+    : timeout;
 
-  try {
-    if (changed.size) {
-      await runtime.patchSource(
-        projectId,
-        after.filter((file) => changed.has(file.path)),
-        result.changedPaths.filter((path) => !afterByPath.has(path)),
-        operationSignal,
-      );
-    }
-
-    let diagnostic;
+  if (contents.length) {
+    const writes = contents.flatMap(({ path, after }) =>
+      after === null ? [] : [{ path, content: after }],
+    );
+    const deletes = contents.flatMap(({ path, after }) =>
+      after === null ? [path] : [],
+    );
     try {
-      diagnostic = options?.typecheck === false
-        ? skippedTypeScriptValidation()
-        : await runTypeCheck(
-          projectId,
-          result.changedPaths,
-          operationSignal,
-        );
+      await runtime.patchSource(projectId, writes, deletes, operationSignal);
     } catch (error) {
-      diagnostic = unavailableTypeScriptValidation(error);
+      await runtime
+        .patchSource(
+          projectId,
+          contents.flatMap(({ path, before }) =>
+            before === null ? [] : [{ path, content: before }],
+          ),
+          contents.flatMap(({ path, before }) =>
+            before === null ? [path] : [],
+          ),
+          AbortSignal.timeout(120_000),
+        )
+        .catch(console.error);
+      throw error;
     }
-    const contents = result.changedPaths.map((path) => ({
-      path,
-      before: beforeByPath.get(path) ?? null,
-      after: afterByPath.get(path) ?? null,
-    }));
-    return { ...result, ...diagnostic, contents };
-  } catch (error) {
-    await runtime.patchSource(
-      projectId,
-      before.filter((file) => changed.has(file.path)),
-      result.changedPaths.filter((path) => !beforeByPath.has(path)),
-      AbortSignal.timeout(120_000),
-    ).catch(console.error);
-    throw error;
   }
+
+  const diagnostic =
+    options?.typecheck === false
+      ? skippedTypeScriptValidation()
+      : await runTypeCheck(projectId, result.changedPaths, operationSignal);
+  return { ...result, ...diagnostic, contents };
 }
 
 /**
@@ -368,7 +391,11 @@ export async function applyProjectChanges(
 export async function checkpointProjectRuntime(
   projectId: string,
   authorType: "AGENT" | "USER" = "AGENT",
-  options: { baseRevisionId: string | null; typecheck?: boolean; signal?: AbortSignal },
+  options: {
+    baseRevisionId: string | null;
+    typecheck?: boolean;
+    signal?: AbortSignal;
+  },
 ) {
   if (!options.baseRevisionId) {
     throw new Error("Project baseline is missing");
@@ -378,7 +405,9 @@ export async function checkpointProjectRuntime(
     options.baseRevisionId,
   );
   const timeout = AbortSignal.timeout(300_000);
-  const operationSignal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const operationSignal = options.signal
+    ? AbortSignal.any([options.signal, timeout])
+    : timeout;
   const files = await captureProjectSourceSnapshot(projectId, operationSignal);
   const changedPaths = changedSourcePathsByHash(revision.files, files);
   if (changedPaths.length === 0) {
@@ -398,18 +427,10 @@ export async function checkpointProjectRuntime(
   });
 
   await markRuntimeRevision(projectId, committed.id);
-  let diagnostic;
-  try {
-    diagnostic = options.typecheck === false
+  const diagnostic =
+    options.typecheck === false
       ? skippedTypeScriptValidation()
-      : await runTypeCheck(
-        projectId,
-        changedPaths,
-        operationSignal,
-      );
-  } catch (error) {
-    diagnostic = unavailableTypeScriptValidation(error);
-  }
+      : await runTypeCheck(projectId, changedPaths, operationSignal);
   return { revisionId: committed.id, changedPaths, ...diagnostic };
 }
 
@@ -422,53 +443,36 @@ export async function materializeGeneratedProjectAssets(
   if (assets.length) await runtime.patchSource(projectId, assets, [], signal);
 }
 
-export async function restoreWorkspaceSnapshot(
-  projectId: string,
-  before: RuntimeFile[],
-  signal: AbortSignal,
-) {
-  const after = await runtime.snapshot(projectId, signal, "metadata");
-  const beforePaths = new Set(before.map((file) => file.path));
-  await runtime.patchSource(
-    projectId, before, after.filter((file) => !beforePaths.has(file.path)).map((file) => file.path), signal,
-  );
-}
-
 export async function runProjectCommand(
   projectId: string,
   command: RuntimeCommandInput,
   signal?: AbortSignal,
 ) {
-  if (!RUNTIME_EXECUTABLES.includes(command.executable)) {
-    throw new Error(`Runtime executable is not allowed: ${command.executable}`);
-  }
-  if (command.cwd !== ".") normalizeProjectPath(command.cwd);
-  if (!command.args.every((arg) => !arg.includes("\0"))) {
-    throw new Error("Command arguments cannot contain null bytes");
-  }
-
-  assertForegroundCommand(command.executable, command.args);
-
-  return runtime.runCommand(projectId, command, signal);
+  return runtime.runCommand(projectId, prepareRuntimeCommand(command), signal);
 }
 
 export async function getProjectRuntimeState(
   projectId: string,
   signal?: AbortSignal,
 ): Promise<RuntimeState> {
-  if (usesVercelSandbox) return vercelSandboxRuntime.getState(projectId, signal, false);
+  if (usesVercelSandbox)
+    return vercelSandboxRuntime.getState(projectId, signal, false);
+  const containerName = containerNameFor(projectId);
   const owner = workspaceOwner(projectId);
-  const prepared = local.bloomPreparedWorkspace;
-  if (prepared?.projectId !== projectId || (owner && owner.projectId !== projectId)) {
-    return {
-      status: owner ? "busy" : "idle",
-      previewUrl: null, revisionId: null, logs: [], diagnostics: [], error: null,
-    };
+  const prepared = preparedWorkspaces.get(containerName);
+  if (
+    prepared?.projectId !== projectId ||
+    (owner && owner.projectId !== projectId)
+  ) {
+    return emptyRuntimeState(owner ? "busy" : "idle");
   }
   const state = await runtime.getState(projectId, signal, false);
-  if (local.bloomPreparedWorkspace !== prepared ||
-      (workspaceOwner(projectId) && workspaceOwner(projectId)?.projectId !== projectId)) {
-    return { ...state, status: "busy", previewUrl: null, logs: [], diagnostics: [] };
+  const currentOwner = workspaceOwner(projectId);
+  if (
+    preparedWorkspaces.get(containerName) !== prepared ||
+    (currentOwner && currentOwner.projectId !== projectId)
+  ) {
+    return emptyRuntimeState("busy");
   }
   return { ...state, revisionId: prepared.revisionId };
 }

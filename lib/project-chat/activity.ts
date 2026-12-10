@@ -70,12 +70,5 @@ export function getActivityDetails(parts: ChatPart[], runId: string) {
   const details = activityDetails(run);
   return visibleActivityParts(run.filter((_, index) => details.has(index)));
 }
-export function getRunParts(parts: ChatPart[], runId: string) {
-  const start = parts.findIndex(part => part.type === "data-activity" && part.data.runId === runId);
-  if (start < 0) return [];
-  const next = parts.findIndex((part, index) => index > start && part.type === "data-activity");
-  return parts.slice(start + 1, next < 0 ? undefined : next);
-}
-
 
 export { isStep as isActivityDetail };

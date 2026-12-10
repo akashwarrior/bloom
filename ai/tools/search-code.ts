@@ -1,4 +1,3 @@
-import { tool } from "ai";
 import { z } from "zod";
 
 import type { ToolParams } from "@/ai/tools";
@@ -9,6 +8,7 @@ import {
   toolFailure,
   toolOutputSchema,
 } from "@/ai/tools/schemas";
+import { tool } from "./tool";
 
 const outputSchema = z.strictObject({
   matches: z.array(
@@ -23,16 +23,21 @@ const outputSchema = z.strictObject({
   truncated: z.boolean(),
 });
 
-export const searchCode = ({ projectId, signal }: Pick<ToolParams, "projectId" | "signal">) =>
+export const searchCode = ({
+  projectId,
+  signal,
+}: Pick<ToolParams, "projectId" | "signal">) =>
   tool({
     description:
-      "Search current runtime source files with bounded surrounding context. Prefer literal mode for symbols and exact text; use regex only when literal search cannot express the query. Narrow with globs when possible and check truncated before assuming every usage was found.",
+      "Find matching lines in project source with file paths, positions, and surrounding context. Use literal queries for exact text, globs to narrow the search, and check truncated for partial results.",
     inputSchema: z.strictObject({
       query: z
         .string()
         .min(1)
         .max(1_000)
-        .describe("Literal text or a safe regular expression, according to mode."),
+        .describe(
+          "Literal text or a safe regular expression, according to mode.",
+        ),
       mode: z
         .enum(["literal", "regex"])
         .default("literal")
@@ -41,7 +46,9 @@ export const searchCode = ({ projectId, signal }: Pick<ToolParams, "projectId" |
         .array(globSchema)
         .max(10)
         .optional()
-        .describe("Optional inclusive file globs; omit to search all source files."),
+        .describe(
+          "Optional inclusive file globs; omit to search all source files.",
+        ),
       caseSensitive: z
         .boolean()
         .default(false)
@@ -66,6 +73,7 @@ export const searchCode = ({ projectId, signal }: Pick<ToolParams, "projectId" |
       try {
         return await searchProjectFiles(projectId, input, signal);
       } catch (error) {
+        signal.throwIfAborted();
         return toolFailure(
           "CODE_SEARCH_FAILED",
           error,

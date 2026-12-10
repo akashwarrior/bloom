@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isModelCapacityError } from "../ai/muse-image.ts";
+import { isModelCapacityError } from "../ai/image-generation.ts";
 
 test("recognizes direct and wrapped capacity failures", () => {
   assert.equal(isModelCapacityError({ statusCode: 429 }), true);

@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  assetIdsIn,
   checkpointCanSeedGeneration,
-  shouldPersistContextCheckpoint,
+  checkpointForStorage,
 } from "../ai/context/checkpoint.ts";
+import type { ModelMessage } from "../ai/model/messages.ts";
 
 const first = { id: "message-a", createdAt: new Date("2026-08-14T10:00:00Z") };
 const second = { id: "message-b", createdAt: new Date("2026-08-14T10:00:00Z") };
@@ -17,31 +19,32 @@ test("uses a checkpoint only when it is strictly before a branch boundary", () =
   assert.equal(checkpointCanSeedGeneration(later, second), false);
 });
 
-test("persists completed compacted progress even when a later provider call fails", () => {
-  const successfulRun = {
-    compactedThisRun: true,
-    completedAgentStep: true,
-    generationFailed: false,
-    aborted: false,
-  };
-
-  assert.equal(shouldPersistContextCheckpoint(successfulRun), true);
-  assert.equal(
-    shouldPersistContextCheckpoint({
-      ...successfulRun,
-      compactedThisRun: false,
-    }),
-    false,
-  );
-  assert.equal(
-    shouldPersistContextCheckpoint({
-      ...successfulRun,
-      generationFailed: true,
-    }),
-    true,
-  );
-  assert.equal(
-    shouldPersistContextCheckpoint({ ...successfulRun, aborted: true }),
-    false,
-  );
+test("a checkpoint is stored as plain model messages with the assets it refers to", () => {
+  const messages: ModelMessage[] = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "<context-checkpoint>…" },
+        { type: "file", mediaType: "image/png", assetId: "logo" },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "c1",
+          toolName: "webScrape",
+          output: {
+            type: "content",
+            value: [{ type: "file", mediaType: "image/webp", assetId: "shot" }],
+          },
+        },
+      ],
+    },
+  ];
+  const stored = checkpointForStorage(messages);
+  assert.deepEqual(stored.checkpointMessages, messages);
+  assert.deepEqual(stored.retainedAssetIds, ["logo", "shot"]);
+  assert.deepEqual(assetIdsIn(stored.checkpointMessages), ["logo", "shot"]);
 });

@@ -8,14 +8,96 @@ import {
   MAX_SOURCE_BYTES,
   MAX_SOURCE_FILE_BYTES,
   MAX_SOURCE_FILES,
+  MODEL_HIDDEN_FILE_PATTERNS,
+  MODEL_VISIBLE_ENV_EXAMPLE,
   SOURCE_EXCLUDED_SEGMENTS,
 } from "./source-limits.ts";
-import { applyTextEdits, type TextEdit } from "./text-edits.ts";
 import { diffLines } from "diff";
+
+type TextEdit = { oldString: string; newString: string };
+
+function occurrences(haystack: string, needle: string) {
+  let count = 0;
+  let index = 0;
+  while (true) {
+    const found = haystack.indexOf(needle, index);
+    if (found === -1) return count;
+    count++;
+    index = found + 1;
+  }
+}
+
+/** Where the file comes closest to a missed anchor, shown so the next attempt needs no extra read. */
+function nearestText(content: string, anchor: string) {
+  const lines = content.split("\n");
+  const wanted = anchor
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 12);
+  for (const line of wanted) {
+    const at = lines.findIndex((candidate) => candidate.trim() === line);
+    if (at === -1) continue;
+    const from = Math.max(0, at - 2);
+    const shown = lines
+      .slice(from, at + 6)
+      .join("\n")
+      .slice(0, 900);
+    return ` The closest text starts at line ${from + 1}:\n${shown}`;
+  }
+  return "";
+}
+
+/**
+ * Replaces exact text anchors in order. Each anchor must appear exactly once
+ * in the file as it exists when that replacement is applied. Later edits see
+ * the result of earlier edits.
+ */
+export function applyTextEdits(
+  path: string,
+  content: string,
+  edits: TextEdit[],
+) {
+  let next = content;
+
+  for (const [index, edit] of edits.entries()) {
+    const label = `replacement ${index + 1}`;
+
+    if (edit.oldString.length === 0) {
+      throw new Error(`${path}: ${label} oldString must not be empty.`);
+    }
+
+    const first = next.indexOf(edit.oldString);
+    if (first === -1) {
+      throw new Error(
+        `${path}: ${label} oldString was not found. Copy the exact current text, including indentation.${nearestText(next, edit.oldString) || " Reread the file first."}`,
+      );
+    }
+
+    const count = occurrences(next, edit.oldString);
+    if (count > 1) {
+      throw new Error(
+        `${path}: ${label} oldString appears ${count} times. Include more surrounding text so it matches exactly once.`,
+      );
+    }
+
+    if (edit.oldString === edit.newString) {
+      throw new Error(
+        `${path}: ${label} newString is identical to oldString; make an actual change.`,
+      );
+    }
+
+    next = `${next.slice(0, first)}${edit.newString}${next.slice(first + edit.oldString.length)}`;
+  }
+
+  if (next === content) {
+    throw new Error(`${path}: replacement made no change.`);
+  }
+
+  return next;
+}
 
 const MAX_READ_FILE_BYTES = 80_000;
 const MAX_READ_TOTAL_BYTES = 250_000;
-const MAX_LIST_RESULTS = 300;
 const EXCLUDED_SEGMENTS = new Set<string>(SOURCE_EXCLUDED_SEGMENTS);
 
 type WorkspaceFile = {
@@ -50,7 +132,6 @@ export type AtomicFileChange =
   | { type: "edit"; path: string; edits: TextEdit[] }
   | { type: "delete"; path: string };
 
-
 function workspaceFile(content: string): WorkspaceFile {
   return {
     content,
@@ -80,39 +161,14 @@ export function normalizeGlob(input: string) {
   return value;
 }
 
-function isExcluded(path: string) {
-  return path.split("/").some((segment) => EXCLUDED_SEGMENTS.has(segment));
-}
-
-function isSensitivePath(path: string) {
-  const name = path.split("/").at(-1)?.toLowerCase() ?? "";
-  return (
-    name === ".env" ||
-    (name.startsWith(".env.") && name !== ".env.example") ||
-    /(?:^|\.)credentials?(?:\.|$)/i.test(name) ||
-    /\.(?:pem|p12|pfx|key)$/i.test(name)
-  );
-}
-
-function isRuntimeArtifactPath(path: string) {
-  const name = path.split("/").at(-1)?.toLowerCase() ?? "";
-
-  return (
-    name.endsWith(".tsbuildinfo") ||
-    name === ".eslintcache" ||
-    name === "yarn-error.log" ||
-    /^(?:npm|pnpm|yarn)-debug\.log(?:\.\d+)?$/.test(name)
-  );
-}
-
 export function isModelVisiblePath(path: string) {
+  const segments = path.split("/");
+  if (segments.some((segment) => EXCLUDED_SEGMENTS.has(segment))) return false;
+  const name = segments.at(-1)?.toLowerCase() ?? "";
   return (
-    !isExcluded(path) && !isSensitivePath(path) && !isRuntimeArtifactPath(path)
+    name === MODEL_VISIBLE_ENV_EXAMPLE ||
+    !MODEL_HIDDEN_FILE_PATTERNS.some((pattern) => pattern.test(name))
   );
-}
-
-function matchesAny(path: string, patterns: string[]) {
-  return patterns.some((pattern) => matchesGlob(path, pattern));
 }
 
 function cursorKey(input: Omit<FileListInput, "cursor">) {
@@ -148,6 +204,33 @@ function decodeCursor(cursor: string, expectedKey: string) {
   }
 }
 
+/** Paginate the sorted runtime metadata after its inclusion globs have been applied. */
+export function listSourceFiles(
+  entries: RuntimeFile[],
+  { patterns, exclude = [], limit, cursor }: FileListInput,
+) {
+  const key = cursorKey({ patterns, exclude, limit });
+  const offset = cursor ? decodeCursor(cursor, key) : 0;
+  const matching = entries.filter(
+    ({ path }) =>
+      isModelVisiblePath(path) &&
+      !exclude.some((glob) => matchesGlob(path, glob)),
+  );
+  const files = matching
+    .slice(offset, offset + limit)
+    .map(({ path, size, content }) => ({
+      path,
+      bytes: size ?? Buffer.byteLength(content),
+    }));
+  const nextOffset = offset + files.length;
+  const truncated = nextOffset < matching.length;
+  return {
+    files,
+    truncated,
+    ...(truncated ? { nextCursor: encodeCursor(key, nextOffset) } : {}),
+  };
+}
+
 export function assertSafeRegex(source: string) {
   if (source.length > 300) {
     throw new Error("Regex queries are limited to 300 characters");
@@ -164,21 +247,6 @@ export function assertSafeRegex(source: string) {
   const quantifiers =
     source.match(/(?:[*+]\??|\{\d+(?:,\d*)?\}\??)/g)?.length ?? 0;
   if (quantifiers > 20) throw new Error("Regex contains too many quantifiers");
-}
-
-function routeFromFile(filePath: string) {
-  const match = filePath.match(
-    /^(?:src\/)?app\/(.*)\/(?:page|route)\.[cm]?[jt]sx?$/,
-  );
-  const rootMatch = filePath.match(
-    /^(?:src\/)?app\/(?:page|route)\.[cm]?[jt]sx?$/,
-  );
-  if (!match && !rootMatch) return null;
-  const segments = (match?.[1] ?? "")
-    .split("/")
-    .filter(Boolean)
-    .filter((segment) => !/^\(.*\)$/.test(segment) && !segment.startsWith("@"));
-  return `/${segments.join("/")}`;
 }
 
 function validateSnapshot(files: Map<string, WorkspaceFile>) {
@@ -209,115 +277,19 @@ function changedPathsBetween(
     .sort();
 }
 
-function cappedRecord(record: Record<string, string>, limit: number) {
-  return Object.fromEntries(
-    Object.entries(record)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .slice(0, limit),
-  );
-}
-
 export class SourceFiles {
   #files: Map<string, WorkspaceFile>;
 
-  constructor(files: RuntimeFile[], { metadataOnly = false } = {}) {
+  constructor(files: RuntimeFile[]) {
     this.#files = new Map(
       files.map((file) => [
         normalizeProjectPath(file.path),
-        file.size === undefined ? workspaceFile(file.content) : { content: file.content, bytes: file.size },
+        file.size === undefined
+          ? workspaceFile(file.content)
+          : { content: file.content, bytes: file.size },
       ]),
     );
-    if (!metadataOnly) validateSnapshot(this.#files);
-  }
-
-  inspectStructured(changedPaths: string[] = []) {
-    let scripts: Record<string, string> = {};
-    let dependencies: Record<string, string> = {};
-    let devDependencies: Record<string, string> = {};
-
-    try {
-      const parsed = JSON.parse(
-        this.#files.get("package.json")?.content || "{}",
-      ) as {
-        scripts?: Record<string, string>;
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-      };
-      scripts = parsed.scripts ?? {};
-      dependencies = parsed.dependencies ?? {};
-      devDependencies = parsed.devDependencies ?? {};
-    } catch {
-      // The agent can inspect and repair an invalid manifest.
-    }
-
-    const paths = [...this.#files.keys()].filter(isModelVisiblePath).sort();
-
-    const keyPatterns = [
-      /^(?:src\/)?app\/layout\.[jt]sx$/,
-      /^(?:src\/)?app\/page\.[jt]sx$/,
-      /^(?:src\/)?app\/globals\.css$/,
-      /^next\.config\.[cm]?[jt]s$/,
-      /^tsconfig\.json$/,
-      /^package\.json$/,
-      /^pnpm-workspace\.yaml$/,
-      /^prisma\/schema\.prisma$/,
-      /^drizzle\.config\./,
-      /^middleware\.[jt]s$/,
-      /^proxy\.[jt]s$/,
-      /^tailwind\.config\./,
-      /^components\.json$/,
-      /^(?:vitest|jest|playwright)\.config\./,
-    ];
-    const allKeyFiles = paths.filter((path) =>
-      keyPatterns.some((pattern) => pattern.test(path)),
-    );
-    const allRoutes = [
-      ...new Set(paths.map(routeFromFile).filter(Boolean)),
-    ].sort() as string[];
-    const allChangedPaths = changedPaths;
-    const truncated =
-      Object.keys(scripts).length > 100 ||
-      Object.keys(dependencies).length > 300 ||
-      Object.keys(devDependencies).length > 300 ||
-      allKeyFiles.length > 100 ||
-      allRoutes.length > 200 ||
-      allChangedPaths.length > 500;
-    scripts = cappedRecord(scripts, 100);
-    dependencies = cappedRecord(dependencies, 300);
-    devDependencies = cappedRecord(devDependencies, 300);
-
-    return {
-      scripts,
-      dependencies,
-      devDependencies,
-      routes: allRoutes.slice(0, 200),
-      keyFiles: allKeyFiles.slice(0, 100),
-      changedPaths: allChangedPaths.slice(0, 500),
-      truncated,
-    };
-  }
-
-  list(input: FileListInput) {
-    const patterns = input.patterns.map(normalizeGlob);
-    const exclude = (input.exclude ?? []).map(normalizeGlob);
-    const limit = Math.min(input.limit, MAX_LIST_RESULTS);
-    const query = { patterns, exclude, limit };
-    const key = cursorKey(query);
-    const offset = input.cursor ? decodeCursor(input.cursor, key) : 0;
-    const all = [...this.#files.entries()]
-      .filter(([path]) => isModelVisiblePath(path))
-      .filter(([path]) => matchesAny(path, patterns))
-      .filter(([path]) => exclude.length === 0 || !matchesAny(path, exclude))
-      .map(([path, file]) => ({ path, bytes: file.bytes }))
-      .sort((a, b) => a.path.localeCompare(b.path));
-    const files = all.slice(offset, offset + limit);
-    const nextOffset = offset + files.length;
-    const truncated = nextOffset < all.length;
-    return {
-      files,
-      truncated,
-      ...(truncated ? { nextCursor: encodeCursor(key, nextOffset) } : {}),
-    };
+    validateSnapshot(this.#files);
   }
 
   readBounded(requests: FileReadInput[]) {
@@ -336,30 +308,9 @@ export class SourceFiles {
         if (!file)
           return { status: "error" as const, path, error: "File not found" };
 
-        const lines = file.content.length === 0 ? [] : file.content.split("\n");
+        const lines = file.content ? file.content.split("\n") : [];
         const startLine = request.startLine ?? 1;
-
-        if (lines.length === 0) {
-          if (startLine !== 1) {
-            return {
-              status: "error" as const,
-              path,
-              error: `startLine exceeds the file's 0 lines`,
-            };
-          }
-
-          return {
-            status: "ok" as const,
-            path,
-            content: "",
-            startLine: 1,
-            endLine: 1,
-            totalLines: 0,
-            truncated: false,
-          };
-        }
-
-        const requestedEnd = request.endLine ?? lines.length;
+        const requestedEnd = request.endLine ?? Math.max(lines.length, 1);
         if (requestedEnd < startLine) {
           return {
             status: "error" as const,
@@ -381,7 +332,7 @@ export class SourceFiles {
         let endLine = startLine - 1;
         const byteLimit = Math.min(MAX_READ_FILE_BYTES, remainingBytes);
         for (let line = startLine; line <= endLimit; line++) {
-          const value = lines[line - 1];
+          const value = `${line}\t${lines[line - 1]}`;
           const bytes =
             Buffer.byteLength(value) + (selected.length > 0 ? 1 : 0);
           if (usedBytes + bytes > byteLimit) break;
@@ -431,31 +382,6 @@ export class SourceFiles {
       return { ...change, path: source };
     });
 
-    const patched = new Map<
-      string,
-      {
-        content: string;
-        addedLines: number;
-        deletedLines: number;
-      }
-    >();
-
-    for (const change of normalized) {
-      const path = change.path;
-      const existing = before.get(path);
-      if (change.type === "create") {
-        continue;
-      }
-      if (!existing) throw new Error(`${path} does not exist`);
-      if (change.type === "edit") {
-        const content = applyTextEdits(path, existing.content, change.edits);
-        patched.set(path, {
-          content,
-          ...lineChanges(existing.content, content),
-        });
-      }
-    }
-
     const summaries: Array<{
       path: string;
       operation: "created" | "edited" | "deleted";
@@ -463,38 +389,35 @@ export class SourceFiles {
       deletedLines: number;
     }> = [];
     for (const change of normalized) {
+      const { path } = change;
+      const existing = before.get(path);
       if (change.type === "create") {
-        const existing = before.get(change.path)!;
-        const file = workspaceFile(change.content);
-        next.set(change.path, file);
+        next.set(path, workspaceFile(change.content));
         summaries.push({
-          path: change.path,
+          path,
           operation: "created",
           addedLines: lineCount(change.content),
           deletedLines: existing ? lineCount(existing.content) : 0,
         });
-      } else if (change.type === "edit") {
-        const result = patched.get(change.path)!;
+        continue;
+      }
 
-        next.set(
-          change.path,
-          workspaceFile(result.content),
-        );
-
+      if (!existing) throw new Error(`${path} does not exist`);
+      if (change.type === "delete") {
+        next.delete(path);
         summaries.push({
-          path: change.path,
-          operation: "edited",
-          addedLines: result.addedLines,
-          deletedLines: result.deletedLines,
-        });
-      } else {
-        const existing = before.get(change.path)!;
-        next.delete(change.path);
-        summaries.push({
-          path: change.path,
+          path,
           operation: "deleted",
           addedLines: 0,
           deletedLines: lineCount(existing.content),
+        });
+      } else {
+        const content = applyTextEdits(path, existing.content, change.edits);
+        next.set(path, workspaceFile(content));
+        summaries.push({
+          path,
+          operation: "edited",
+          ...lineChanges(existing.content, content),
         });
       }
     }
@@ -529,7 +452,9 @@ function lineChanges(before: string, after: string) {
 }
 
 function sourceContentSha256(file: RuntimeFile) {
-  return createHash("sha256").update(file.content, file.encoding ?? "utf8").digest("hex");
+  return createHash("sha256")
+    .update(file.content, file.encoding ?? "utf8")
+    .digest("hex");
 }
 
 /** Compares a snapshot against revision file hashes without loading file contents. */

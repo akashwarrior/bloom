@@ -1,14 +1,14 @@
-export const AGENT_CONTEXT_TOKEN_LIMIT = 400_000;
+import { isRecord, visitContextValues } from "./estimate.ts";
+import type { ModelMessage } from "../model/messages.ts";
 
-export type MessageBoundary = {
-  id: string;
-  createdAt: Date;
-};
+/**
+ * A compacted context is stored so the next turn can start from it instead of the full history.
+ * Model messages are plain JSON with attachments as asset references, so it is stored as is.
+ */
 
-function messageComesBefore(
-  left: MessageBoundary,
-  right: MessageBoundary,
-) {
+export type MessageBoundary = { id: string; createdAt: Date };
+
+function comesBefore(left: MessageBoundary, right: MessageBoundary) {
   return (
     left.createdAt < right.createdAt ||
     (left.createdAt.getTime() === right.createdAt.getTime() &&
@@ -16,29 +16,32 @@ function messageComesBefore(
   );
 }
 
+/** A checkpoint can start a run only when it ends before the message the run branches from. */
 export function checkpointCanSeedGeneration(
-  checkpointBoundary: MessageBoundary,
-  generationBoundary?: MessageBoundary,
+  checkpoint: MessageBoundary,
+  branchFrom?: MessageBoundary,
 ) {
-  return (
-    generationBoundary === undefined ||
-    messageComesBefore(checkpointBoundary, generationBoundary)
-  );
+  return branchFrom === undefined || comesBefore(checkpoint, branchFrom);
 }
 
-export function shouldPersistContextCheckpoint(options: {
-  compactedThisRun: boolean;
-  completedAgentStep: boolean;
-  generationFailed: boolean;
-  aborted: boolean;
-}) {
-  // A late provider failure does not invalidate already completed, persisted
-  // steps. Keeping their compacted prefix is what makes the next continuation
-  // resumable without replaying the full tool transcript. Aborts remain
-  // excluded because the in-flight step boundary may be user-controlled.
-  return (
-    options.compactedThisRun &&
-    options.completedAgentStep &&
-    !options.aborted
-  );
+/** The stored assets a context refers to. */
+export function assetIdsIn(messages: unknown) {
+  const ids = new Set<string>();
+  visitContextValues(messages, (value) => {
+    if (
+      isRecord(value) &&
+      value.type === "file" &&
+      typeof value.assetId === "string"
+    )
+      ids.add(value.assetId);
+  });
+  return [...ids];
+}
+
+/** A compacted context, ready to store. */
+export function checkpointForStorage(messages: ModelMessage[]) {
+  return {
+    checkpointMessages: JSON.parse(JSON.stringify(messages)) as ModelMessage[],
+    retainedAssetIds: assetIdsIn(messages),
+  };
 }

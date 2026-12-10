@@ -7,9 +7,9 @@ import {
   resolveFonts,
   storedDirection,
   type FontCatalog,
-} from "../ai/design/brief.ts";
+} from "../ai/design/direction.ts";
 import { generateThemeCss } from "../ai/design/theme.ts";
-import { directionInput } from "./fixtures/brief.ts";
+import { directionInput } from "./fixtures/direction.ts";
 
 test("a generated theme keeps neutral overlays and named palette utilities", async () => {
   const catalogPath = createRequire(import.meta.url).resolve(

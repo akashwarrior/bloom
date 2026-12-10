@@ -1,4 +1,3 @@
-import { tool } from "ai";
 import { z } from "zod";
 
 import type { ToolParams } from "@/ai/tools";
@@ -9,6 +8,7 @@ import {
   toolFailure,
   toolOutputSchema,
 } from "@/ai/tools/schemas";
+import { tool } from "./tool";
 
 const outputSchema = z.strictObject({
   files: z.array(
@@ -21,16 +21,19 @@ const outputSchema = z.strictObject({
   nextCursor: z.string().optional(),
 });
 
-export const listFiles = ({ projectId, signal }: Pick<ToolParams, "projectId" | "signal">) =>
+export const listFiles = ({
+  projectId,
+  signal,
+}: Pick<ToolParams, "projectId" | "signal">) =>
   tool({
     description:
-      "List current project files matching one or more globs. Use this when the compact project snapshot or code search is insufficient. Generated directories, dependencies, caches, coverage, and build output are always excluded. Continue with nextCursor when truncated.",
+      "List source paths and sizes matching project globs. Use narrow patterns for files missing from the project snapshot. Continue with nextCursor when truncated.",
     inputSchema: z.strictObject({
       patterns: z
         .array(globSchema)
         .min(1)
         .max(10)
-        .describe("Inclusive globs; use the narrowest patterns that answer the question."),
+        .describe("Include files matching any of these globs."),
       exclude: z
         .array(globSchema)
         .max(10)
@@ -54,6 +57,7 @@ export const listFiles = ({ projectId, signal }: Pick<ToolParams, "projectId" | 
       try {
         return await listProjectFiles(projectId, input, signal);
       } catch (error) {
+        signal.throwIfAborted();
         return toolFailure(
           "FILE_LIST_FAILED",
           error,

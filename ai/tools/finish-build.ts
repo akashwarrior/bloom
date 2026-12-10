@@ -1,28 +1,133 @@
-import { tool } from "ai";
-import { createPatch } from "diff";
 import { z } from "zod";
 
-import { critiqueBlockers, MAX_CRITIQUE_ROUNDS, runDesignCritic } from "@/ai/design-critic";
-import { requestText } from "@/ai/request-text";
+import { unusedClientArtwork } from "@/ai/client-artwork";
+import { nearestImage, type ImageCandidate } from "@/ai/image-references";
 import type { ToolParams } from "@/ai/tools";
-import { inspectRender } from "@/ai/design/inspect-render";
 import { toolFailure, toolOutputSchema } from "@/ai/tools/schemas";
 import { capturePreview, replayInteraction } from "@/ai/tools/web-scrape";
-import { lintSourceChange, summarizeViolations } from "@/ai/design/lint";
+import { projectImageIndex } from "@/ai/generated-assets.server";
+import { routeOfFile } from "@/lib/runtime/site-routes";
+import {
+  sweepProjectSite,
+  type SiteSweep,
+} from "@/lib/runtime/web-scrape.server";
 import {
   captureProjectSourceSnapshot,
   validateProjectTypes,
 } from "@/lib/runtime/runtime-service.server";
 import type { RuntimeFile } from "@/lib/runtime/protocol";
+import { tool } from "./tool";
 
-/** The preview route of a page file: `app/(marketing)/pricing/page.tsx` is `/pricing`. */
-function routeOf(pagePath: string | null) {
-  const segments = (pagePath ?? "app/page.tsx").split("/").slice(1, -1).filter((segment) => !/^\(.*\)$/.test(segment));
-  return `/${segments.join("/")}`;
+/** The route finishBuild captures: the homepage when this run made a design and wrote it, otherwise the last captured or edited route. */
+export function reviewRoute({
+  designedThisRun,
+  wroteHomepage,
+  previewUrl,
+  pagePath,
+}: {
+  designedThisRun: boolean;
+  wroteHomepage: boolean;
+  previewUrl: string | null;
+  pagePath: string | null;
+}) {
+  if (designedThisRun && wroteHomepage) return "/";
+  return previewUrl ?? (pagePath ? routeOfFile(pagePath) : "/");
 }
 
-/** Steps a round of design revisions needs; with fewer left the review would only cut the run off. */
-const REVISION_STEPS = 25;
+async function siteSweepLines(
+  sweep: SiteSweep,
+  reviewRoutePath: string,
+  loadIndex: () => Promise<ImageCandidate[]>,
+) {
+  const covered = reviewRoutePath.split(/[?#]/)[0] || "/";
+  const issues: string[] = [];
+  let index: ImageCandidate[] | null = null;
+  const also = (paths: string[], wrap: (path: string) => string) =>
+    paths.length > 1 ? ` (and ${paths.slice(1, 4).map(wrap).join(", ")})` : "";
+  const grouped = <T extends { path: string; routeFile: string | null }>(
+    pages: T[],
+    key: (page: T) => string,
+  ) => {
+    const groups = new Map<string, T[]>();
+    for (const page of pages) {
+      const id = `${page.routeFile ?? page.path}\n${key(page)}`;
+      groups.set(id, [...(groups.get(id) ?? []), page]);
+    }
+    return [...groups.values()];
+  };
+
+  for (const group of grouped(
+    sweep.pages.filter((page) => page.diagnostics.length > 0),
+    (page) => page.diagnostics.join("|"),
+  )) {
+    const paths = group.map((page) => page.path);
+    const messages = group[0]!.diagnostics
+      .slice(0, 3)
+      .map((message) => message.slice(0, 300));
+    messages[messages.length - 1] = messages[messages.length - 1]!.replace(
+      /\.+$/,
+      "",
+    );
+    issues.push(
+      `\`${paths[0]}\`${also(paths, (path) => `\`${path}\``)} logs errors in the browser: ${messages.join(" | ")}. Fix their cause.`,
+    );
+  }
+  for (const page of sweep.pages) {
+    if (page.status >= 400 || page.status === 0) continue;
+    if (page.path !== covered && page.brokenImages.length > 0) {
+      index ??= await loadIndex().catch(() => []);
+      const suggestions = page.brokenImages.flatMap((bad) => {
+        const match = nearestImage(bad, index!);
+        return match?.localPath
+          ? [`\`${bad}\` → ${match.name} at \`${match.localPath}\``]
+          : [];
+      });
+      issues.push(
+        `${page.path} shows images the browser could not load: ${page.brokenImages.join(", ")}.${suggestions.length > 0 ? ` ${suggestions.join(" ")}` : ""}`,
+      );
+    }
+    if (page.path !== covered && page.overflowPx > 1) {
+      issues.push(
+        `\`${page.path}\` extends ${page.overflowPx}px beyond the page width. Fix the widths of the overflowing regions and keep any intentional horizontal scrolling inside its own container.`,
+      );
+    }
+  }
+  for (const group of grouped(
+    sweep.pages.filter(
+      (page) =>
+        page.status > 0 && page.status < 400 && page.sourceNames.length > 0,
+    ),
+    (page) => page.sourceNames[0]!.file,
+  )) {
+    const paths = group.map((page) => page.path);
+    issues.push(
+      `${paths[0]}${also(paths, (path) => path)} shows visitors the name of a source file: "${group[0]!.sourceNames[0]!.excerpt}". Visitors cannot use it; remove that text. Notes for the people who edit the site belong in docs/.`,
+    );
+  }
+  for (const link of sweep.brokenLinks) {
+    if (link.from) {
+      issues.push(
+        `\`${link.from}\` links to \`${link.href}\`, which returns HTTP ${link.status}. Build that page or link to one that exists.`,
+      );
+    } else {
+      const file = sweep.pages.find(
+        (page) => page.path === link.href,
+      )?.routeFile;
+      issues.push(
+        `\`${link.href}\` returns HTTP ${link.status}. Fix ${file ?? "its page"}.`,
+      );
+    }
+  }
+  const notes = sweep.unreachedRoutes
+    .slice(0, 5)
+    .map((file) => `Nothing on the site links to ${file}`);
+  if (issues.length === 0) {
+    notes.unshift(
+      `Opened ${sweep.pages.length} pages of the site: no browser errors, missing pages or broken images${sweep.skipped > 0 ? `; ${sweep.skipped} more pages of the same routes were not opened` : ""}`,
+    );
+  }
+  return { issues, notes };
+}
 
 const outputSchema = toolOutputSchema(
   z.strictObject({
@@ -30,264 +135,244 @@ const outputSchema = toolOutputSchema(
     attempt: z.number().int().positive(),
     blocking: z.array(z.string()).max(20),
     verified: z.array(z.string()).max(20),
-    /** What the design reviewer said already works; keep it while revising. */
-    keep: z.array(z.string()).max(4).optional(),
-    warnings: z.array(z.string()).optional(),
+    /** What to do after this failed check, counted across the run. */
+    next: z.string().optional(),
   }),
 );
 
-function reviewSourceChanges(snapshot: RuntimeFile[], baselines: Map<string, string | null>) {
-  const current = new Map(snapshot.map(file => [file.path, file]));
-  const excerpts: string[] = [];
-  let remaining = 10_000;
-  let omitted = 0;
-  for (const [path, before] of baselines) {
-    if (!/\.(?:[cm]?[jt]sx?|mdx|css)$/.test(path) || /(?:\.min\.|\.generated\.|\.d\.ts$)/.test(path)) continue;
-    const file = current.get(path);
-    const after = file?.content ?? null;
-    if (before === after) continue;
-    if (file?.encoding === "base64" || remaining === 0 || (before?.length ?? 0) + (after?.length ?? 0) > 100_000) {
-      omitted += 1;
-      continue;
-    }
-    const patch = createPatch(path, before ?? "", after ?? "", "before", "after", {
-      context: 2, timeout: 50,
-    });
-    if (!patch) {
-      omitted += 1;
-      continue;
-    }
-    const length = Math.min(remaining, 2_500);
-    excerpts.push(patch.length > length ? patch.slice(0, length) + "\n[Excerpt truncated]" : patch);
-    remaining -= Math.min(length, patch.length);
+type FinishContext = Pick<
+  ToolParams,
+  "projectId" | "signal" | "session" | "logger"
+>;
+type Verification = { blocking: string[]; verified: string[] };
+const APP_PAGE_FILE = /^app\/(?:.*\/)?page\.[jt]sx?$/;
+
+function checkRoutes(
+  session: FinishContext["session"],
+  routeFiles: string[],
+  { blocking, verified }: Verification,
+) {
+  const pagePath = session.lastPagePath;
+  if (pagePath) {
+    if (routeFiles.includes(pagePath))
+      verified.push(`Page route exists at ${pagePath}`);
+    else
+      blocking.push(
+        `The page edited in this run, ${pagePath}, does not exist.`,
+      );
+  } else if (routeFiles.length) {
+    verified.push("A page route exists in app/");
+  } else {
+    blocking.push("No app route page exists. Build the page before finishing.");
   }
-  if (omitted) excerpts.push(`Omitted source changes: ${omitted}.`);
-  return excerpts.join("\n\n");
 }
 
-/**
- * Final verification. It checks the current source, not the model's summary:
- * typecheck, design-contract violations, the page
- * route edited in this run, and whether desktop and mobile previews were
- * captured after the latest source write.
- */
-export const finishBuild = ({
-  projectId,
-  signal,
-  session,
-  logger,
-}: Pick<ToolParams, "projectId" | "signal" | "session" | "logger">) => {
+async function checkLinkedPages(
+  { projectId, signal, session, logger }: FinishContext,
+  route: string,
+  routeFiles: string[],
+  snapshot: RuntimeFile[],
+  { blocking, verified }: Verification,
+) {
+  try {
+    let sweep = session.currentSiteSweep;
+    if (!sweep) {
+      const authoredFiles = snapshot
+        .map(({ path }) => path)
+        .filter((path) => /^(?:app|components|lib|docs)\//.test(path));
+      sweep = await logger.measurePhase(
+        "finishBuild.site_sweep",
+        () =>
+          sweepProjectSite({ projectId, signal, routeFiles, authoredFiles }),
+        (found) => ({
+          pages: found.pages.length,
+          issues:
+            found.pages.filter(
+              (page) =>
+                page.diagnostics.length ||
+                page.brokenImages.length ||
+                page.sourceNames.length,
+            ).length + found.brokenLinks.length,
+        }),
+      );
+      session.recordSiteSweep(sweep);
+    }
+    const { issues, notes } = await siteSweepLines(sweep, route, () =>
+      projectImageIndex(projectId),
+    );
+    if (session.designedThisRun) blocking.push(...issues);
+    else verified.push(...issues.map((issue) => `Site check note: ${issue}`));
+    verified.push(...notes);
+  } catch (error) {
+    signal.throwIfAborted();
+    await logger.write("finish_build.site_sweep_failed", { error });
+    verified.push("The site-wide page check was unavailable");
+  }
+}
+
+async function checkPreviews(
+  { projectId, signal, session, logger }: FinishContext,
+  route: string,
+  { blocking, verified }: Verification,
+) {
+  for (const viewport of ["desktop", "mobile"] as const) {
+    if (!session.previewIsCurrent(viewport, route)) {
+      await logger
+        .measurePhase(`finishBuild.capture_${viewport}`, () =>
+          capturePreview({ projectId, signal, session }, route, viewport),
+        )
+        .catch(async (error) => {
+          signal.throwIfAborted();
+          await logger.write("finish_build.capture_failed", { error });
+        });
+    }
+    if (!session.previewIsCurrent(viewport, route)) {
+      blocking.push(
+        `The ${viewport} preview of ${route} could not be captured. Open it with webScrape viewport "${viewport}" and fix its diagnostics.`,
+      );
+      continue;
+    }
+
+    verified.push(
+      `${viewport} preview was captured after the final source write`,
+    );
+    const { brokenImages, horizontalOverflowPx = 0 } =
+      session.previewProblems[viewport];
+    if (brokenImages?.length) {
+      blocking.push(
+        `${viewport} preview of ${route} could not load these images: ${brokenImages.join(", ")}. Use the installed localPath for Bloom artwork.`,
+      );
+    }
+    if (horizontalOverflowPx > 1) {
+      blocking.push(
+        `${viewport} preview of ${route} extends ${horizontalOverflowPx}px beyond the page width. Fix the overflowing regions and keep intentional scrolling inside its container.`,
+      );
+    }
+  }
+
+  if (!session.interaction || blocking.length) return;
+
+  let detail = "";
+  if (!session.interactionIsCurrent) {
+    await logger
+      .measurePhase("finishBuild.interaction_replay", () =>
+        replayInteraction({ projectId, signal, session }),
+      )
+      .catch((error) => {
+        signal.throwIfAborted();
+        detail = ` (${(error instanceof Error ? error.message : String(error)).slice(0, 300)})`;
+      });
+  }
+  if (session.interactionIsCurrent) {
+    verified.push("The recorded interaction steps ran on the final source");
+  } else {
+    blocking.push(
+      `The recorded interaction could not be replayed${detail}. Fix the issue and verify the interaction again with webScrape actions.`,
+    );
+  }
+}
+
+export const finishBuild = (context: FinishContext) => {
+  const { projectId, signal, session, logger } = context;
   let attempts = 0;
-  let renderReview: { version: number; correction: string | null; observation?: string; warning?: string } | undefined;
 
   return tool({
     description:
-      "Verify the finished build. Run it after the final edit. It checks the full TypeScript build, design-contract violations and the page route edited in this run, then captures desktop and mobile itself and replays the interaction you exercised with webScrape on the final source, so you do not need to capture again before calling it. One independent reviewer then looks at those captures: against the direction when a design was created in this run, against the requested change otherwise. A failed result blocks completion: fix every listed item and call it again. After three failed attempts, report every open gap and do not claim the build passed.",
+      "Verify the build after the final edit. Checks TypeScript, site routes, browser diagnostics, broken images, overflow and client artwork, captures desktop and mobile, and replays any recorded interaction. Fix reported blockers and call finishBuild again.",
     inputSchema: z.strictObject({}),
     outputSchema,
-    execute: async (_input, { messages }) => {
-      attempts += 1;
-      const attempt = attempts;
+    execute: async () => {
+      const attempt = ++attempts;
       const blocking: string[] = [];
       const verified: string[] = [];
-
-      try {
-        const [types, snapshot] = await Promise.all([
-          validateProjectTypes(projectId, signal),
-          captureProjectSourceSnapshot(projectId, signal),
-        ]);
-
-        if (types.validation.status === "passed") {
-          verified.push("TypeScript check passed");
-          session.recordTypecheckPassed();
-        } else {
-          blocking.push(
-            `TypeScript verification did not pass (${types.validation.status}).${types.tscError ? `\n${types.tscError.slice(0, 1_500)}` : ""}`,
-          );
-        }
-
-        const design = session.appliedDirection;
-        if (!design) {
-          blocking.push("No design system has been applied. Call designSite before finishing.");
-        }
-
-        const pagePath = session.lastPagePath;
-        if (pagePath) {
-          if (snapshot.some((file) => file.path === pagePath)) {
-            verified.push(`Page route exists at ${pagePath}`);
-          } else {
-            blocking.push(`The page edited in this run, ${pagePath}, does not exist.`);
-          }
-        } else if (snapshot.some((file) => /^app\/(?:.*\/)?page\.tsx$/.test(file.path))) {
-          verified.push("A page route exists in app/");
-        } else {
-          blocking.push("No app route page exists. Build the page before finishing.");
-        }
-
-        if (design) {
-          const violations = snapshot.flatMap((file) =>
-            /\.(?:[cm]?[jt]sx?|mdx)$/i.test(file.path)
-              ? lintSourceChange({
-                path: file.path,
-                before: session.baselines.get(file.path) ?? null,
-                after: file.content,
-              })
-              : [],
-          );
-          if (violations.length > 0) {
-            blocking.push(
-              `${violations.length} design-contract violation(s) remain:\n${summarizeViolations(violations, 12).join("\n")}`,
-            );
-          } else {
-            verified.push("Current source passed the design-contract checks");
-          }
-        }
-
-        // The final state is captured here, so an edit after the builder's own captures costs no extra round.
-        if (session.hasEdits && blocking.length === 0) {
-          const route = session.previewUrl ?? routeOf(pagePath);
-          for (const viewport of ["desktop", "mobile"] as const) {
-            if (!session.previewIsCurrent(viewport)) {
-              await capturePreview({ projectId, signal, session }, route, viewport).catch(async (error) => {
-                signal.throwIfAborted();
-                await logger.write("finish_build.capture_failed", { error });
-              });
-            }
-            if (session.previewIsCurrent(viewport)) {
-              verified.push(`${viewport} preview was captured after the final source write`);
-            } else {
-              blocking.push(`The ${viewport} preview of ${route} could not be captured. Open it with webScrape viewport "${viewport}", fix what its diagnostics report, and call finishBuild again.`);
-            }
-          }
-          if (session.review?.interaction && blocking.length === 0) {
-            let failure = "";
-            if (!session.interactionIsCurrent && session.interaction) {
-              await replayInteraction({ projectId, signal, session }).catch((error) => {
-                signal.throwIfAborted();
-                failure = ` (${(error instanceof Error ? error.message : String(error)).slice(0, 300)})`;
-              });
-            }
-            if (session.interactionIsCurrent) {
-              verified.push("The preview interaction reaches its expected result on the final source");
-            } else if (session.interaction) {
-              blocking.push(`The interaction that reached ${session.interaction.expectVisible} earlier no longer does after the latest edits${failure}. Fix it and exercise it again with webScrape actions and expectVisible: ${session.review.interaction}`);
-            } else {
-              blocking.push(`Exercise the task once with webScrape actions and set expectVisible to the selector for the expected result, then call finishBuild again: ${session.review.interaction}`);
-            }
-          }
-        }
-
-        // One reviewer per run: the design reviewer for a design made in this run, the change review otherwise.
-        const designDoc = snapshot.find((file) => file.path === "DESIGN.md")?.content;
-        const directed = Boolean(session.designedThisRun && session.appliedDirection && designDoc);
-        if (!blocking.length && !directed && (session.review || session.hasEdits) && renderReview?.version !== session.editVersion) {
-          const version = session.editVersion;
-          const priorCorrection = renderReview?.correction ?? undefined;
-          try {
-            const review = await inspectRender(
-              projectId,
-              session,
-              messages,
-              AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
-              reviewSourceChanges(snapshot, session.baselines),
-              priorCorrection,
-            );
-            renderReview = {
-              version,
-              observation: review.observation,
-              correction: review.decision === "revise" ? review.reason : null,
-            };
-            await logger.write("design.reviewed", { status: review.decision, attempt });
-          } catch (error) {
-            signal.throwIfAborted();
-            await logger.write("design.review_unavailable", { error, attempt });
-            renderReview = {
-              version, correction: priorCorrection ?? null,
-              warning: priorCorrection
-                ? `The visual review was unavailable. This finding remains unverified: ${priorCorrection}`
-                : "The independent visual review was unavailable.",
-            };
-          }
-          if (version !== session.editVersion) blocking.push("The source changed during review. Capture the updated screen and verify again.");
-        }
-        if (renderReview?.version === session.editVersion) {
-          if (renderReview.observation) verified.push(`Visual review: ${renderReview.observation}`);
-          if (renderReview.correction && !renderReview.warning) blocking.push(renderReview.correction);
-        }
-        const reviewDue = blocking.length === 0 && directed && designDoc && session.critiqueRounds < MAX_CRITIQUE_ROUNDS;
-        if (reviewDue && session.stepsLeft < REVISION_STEPS) {
-          verified.push("The design review was skipped because the run is close to its step limit");
-        } else if (reviewDue) {
-          const round = session.critiqueRounds + 1;
-          const critique = await runDesignCritic({
-            projectId,
-            signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
-            logger,
-            request: requestText(messages),
-            designDoc,
-            round,
-            shots: { desktop: session.previewShots("desktop"), mobile: session.previewShots("mobile") },
-            pageText: session.previewText,
-            replacedOpening: session.replacedOpening,
-            before: session.reviewedShots,
-          }).catch(async (error) => {
-            signal.throwIfAborted();
-            await logger.write("design_critic.failed", { error });
-            return null;
-          });
-          if (!critique) {
-            verified.push("The design review was unavailable, so the page was not reviewed by the design reviewer");
-          } else {
-            session.critiqueRounds = round;
-            session.reviewedShots = session.previewShots("desktop");
-            session.revisionsRequested = Boolean(critique.unsupportedClaims) || (critique.verdict === "revise" && critique.issues.length > 0);
-            if (session.revisionsRequested) {
-              // A review is not a failed verification attempt; it does not use one up.
-              attempts -= 1;
-              const revisions = [
-                `The build is sound, but the design reviewer asks for revisions (review ${round} of ${MAX_CRITIQUE_ROUNDS}). First impression: ${critique.firstImpression} Make these changes and keep what is listed under keep. If a change would cover content or make the page worse, leave that part as it was and say so. Then call finishBuild.`,
-                ...critiqueBlockers(critique),
-              ];
-              session.lastVerificationFailure = revisions.join("\n").slice(0, 1600);
-              return {
-                status: "failed" as const,
-                attempt,
-                blocking: revisions.slice(0, 20),
-                verified,
-                keep: critique.keep,
-              };
-            }
-            verified.push(`The design reviewer approved the page against the direction (review ${round})`);
-            for (const issue of critique.issues) verified.push(`Reviewer note, not blocking: ${issue.where}: ${issue.problem}`);
-          }
-        } else if (blocking.length === 0 && session.designedThisRun && session.revisionsRequested) {
-          verified.push("The revisions requested in the last design review were made but not reviewed again");
-        }
-
-        if (blocking.length === 0) {
-          session.recordVerification();
-          return {
-            status: "passed" as const,
-            attempt,
-            blocking,
-            verified: verified.slice(0, 20),
-            ...(renderReview?.warning ? { warnings: [renderReview.warning] } : {}),
-          };
-        }
-
-        session.lastVerificationFailure = blocking.join("\n").slice(0, 1600);
+      const checks = { blocking, verified };
+      const fail = (issues: string[]) => {
+        session.recordVerificationFailure(issues.join("\n"));
         return {
           status: "failed" as const,
           attempt,
-          blocking: blocking.slice(0, 20),
-          verified,
+          blocking: issues.slice(0, 20),
+          verified: verified.slice(0, 20),
+          next: "Fix everything listed in one batch, then call finishBuild again.",
+        };
+      };
+
+      try {
+        const [types, snapshot] = await Promise.all([
+          session.typecheckIsCurrent
+            ? null
+            : logger.measurePhase("finishBuild.typecheck", () =>
+                validateProjectTypes(projectId, signal),
+              ),
+          captureProjectSourceSnapshot(projectId, signal),
+        ]);
+        signal.throwIfAborted();
+        const typesPassed =
+          types === null || types.validation.status === "passed";
+        if (types && !typesPassed) {
+          const detail = types.tscError
+            ? `\n${types.tscError.slice(0, 1_500)}`
+            : "";
+          blocking.push(
+            `TypeScript verification did not pass (${types.validation.status}).${detail}`,
+          );
+        } else {
+          verified.push("TypeScript check passed");
+          if (types) session.recordTypecheckPassed();
+        }
+
+        const routeFiles = snapshot.flatMap(({ path }) =>
+          APP_PAGE_FILE.test(path) ? [path] : [],
+        );
+        checkRoutes(session, routeFiles, checks);
+        const route = reviewRoute({
+          designedThisRun: session.designedThisRun,
+          wroteHomepage:
+            session.editedPaths.has("app/page.tsx") &&
+            routeFiles.includes("app/page.tsx"),
+          previewUrl: session.previewUrl,
+          pagePath: session.lastPagePath,
+        });
+        if (session.hasEdits && typesPassed) {
+          await checkLinkedPages(context, route, routeFiles, snapshot, checks);
+        }
+
+        const sweep = session.currentSiteSweep;
+        const loadedImages = sweep ? new Set(sweep.loadedImages) : null;
+        const unusedArtwork = loadedImages
+          ? session.placedArtwork.filter(
+              ({ localPath }) => !loadedImages.has(localPath),
+            )
+          : unusedClientArtwork(session.placedArtwork, snapshot);
+        for (const { name, localPath } of unusedArtwork) {
+          blocking.push(
+            `Display the client's ${name} directly from ${localPath} where the direction places it. Use the supplied file in the header and footer for logos. Crop a detail from its reference_url with generateAsset if needed.`,
+          );
+        }
+        if (session.placedArtwork.length && !unusedArtwork.length) {
+          verified.push("The client's supplied artwork is used on the site");
+        }
+
+        if (!blocking.length && session.hasEdits)
+          await checkPreviews(context, route, checks);
+        if (blocking.length) return fail(blocking);
+
+        session.recordVerification();
+        return {
+          status: "passed" as const,
+          attempt,
+          blocking,
+          verified: verified.slice(0, 20),
         };
       } catch (error) {
-        return toolFailure(
+        signal.throwIfAborted();
+        const failure = toolFailure(
           "FINISH_BUILD_FAILED",
           error,
-          "This is an environment failure, not a reason to skip verification. Retry finishBuild once; if it still fails, report the unverified build to the user.",
+          "Retry finishBuild once. If it still fails, report what could not be verified.",
         );
+        session.recordVerificationFailure(failure.error.message);
+        return failure;
       }
     },
   });

@@ -11,13 +11,15 @@ export type ChatRun = {
   requestId: string;
   status: ChatRunStatus;
   error: string | null;
-  resultRevisionId: string | null;
   canRetry: boolean;
   startedAt: number;
   finishedAt: number | null;
 };
 
-export type FailedChatRun = Pick<ChatRun, "id" | "startedAt" | "status" | "error"> & {
+export type FailedChatRun = Pick<
+  ChatRun,
+  "id" | "startedAt" | "status" | "error"
+> & {
   targetMessageId: string;
   finishedAt: number;
 };

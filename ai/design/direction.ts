@@ -1,99 +1,487 @@
 import { z } from "zod";
 
-import { contrastRatio, isLightColor, parseColor, toHex, type Rgb } from "./color.ts";
+type Rgb = { r: number; g: number; b: number };
+
+const HEX_PATTERN = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
+const RGB_PATTERN =
+  /^rgba?\(\s*(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)[\s,]+(\d+(?:\.\d+)?)(?:[\s,/]+(\d*\.?\d+%?))?\s*\)$/i;
+
+function clampChannel(value: number) {
+  return Math.max(0, Math.min(255, Math.round(value)));
+}
+
+function parseColor(value: string): Rgb | null {
+  const input = value.trim();
+  const hex = HEX_PATTERN.exec(input);
+  if (hex) {
+    const digits =
+      hex[1]!.length === 3
+        ? hex[1]!
+            .split("")
+            .map((digit) => digit + digit)
+            .join("")
+        : hex[1]!;
+    return {
+      r: Number.parseInt(digits.slice(0, 2), 16),
+      g: Number.parseInt(digits.slice(2, 4), 16),
+      b: Number.parseInt(digits.slice(4, 6), 16),
+    };
+  }
+  const rgb = RGB_PATTERN.exec(input);
+  if (!rgb) return null;
+  const alpha = rgb[4];
+  if (alpha !== undefined) {
+    const numericAlpha = alpha.endsWith("%")
+      ? Number.parseFloat(alpha) / 100
+      : Number.parseFloat(alpha);
+    if (numericAlpha < 0.5) return null;
+  }
+  return {
+    r: clampChannel(Number.parseFloat(rgb[1]!)),
+    g: clampChannel(Number.parseFloat(rgb[2]!)),
+    b: clampChannel(Number.parseFloat(rgb[3]!)),
+  };
+}
+
+function linearChannel(channel: number) {
+  const value = channel / 255;
+  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+}
+
+/** WCAG relative luminance in [0, 1]. */
+function relativeLuminance({ r, g, b }: Rgb) {
+  return (
+    0.2126 * linearChannel(r) +
+    0.7152 * linearChannel(g) +
+    0.0722 * linearChannel(b)
+  );
+}
+
+function contrastRatio(first: Rgb, second: Rgb) {
+  const a = relativeLuminance(first);
+  const b = relativeLuminance(second);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+/** Perceived lightness class used for theme decisions: CIE L* of 60 or more. */
+function isLightColor(color: Rgb) {
+  const y = relativeLuminance(color);
+  return 116 * (y > 0.008856 ? Math.cbrt(y) : 7.787 * y + 16 / 116) - 16 >= 60;
+}
 
 /**
- * The art direction written by the design director for one request. Nothing
+ * The art direction submitted through designSite for one request. Nothing
  * here is a preset or a template: every value is authored per project, then
  * checked mechanically (contrast, font availability) before it is applied.
  */
 
-const hex = z.string().regex(/^#[0-9a-fA-F]{6}$/, "Use a six-digit hex color such as #1A2B3C.");
+const hex = z
+  .string()
+  .regex(/^#[0-9a-fA-F]{6}$/, "Use a six-digit hex color such as #1A2B3C.");
 
 const prose = (min: number, max: number) => z.string().trim().min(min).max(max);
 
 const paletteColorSchema = z.strictObject({
-  name: z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/, "Use a short kebab-case name.").min(2).max(24)
+  name: z
+    .string()
+    .regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/, "Use a short kebab-case name.")
+    .min(2)
+    .max(24)
     .describe("What this color is called in this design."),
   value: hex,
-  on: hex.describe("The text color that sits on this color wherever it is used as a surface."),
-  use: prose(8, 200).describe("Where this color appears and how much of the page it may occupy."),
+  on: hex.describe(
+    "The text color that sits on this color wherever it is used as a surface.",
+  ),
+  use: prose(8, 200).describe(
+    "Where this color appears and how much of the page it may occupy.",
+  ),
 });
 
 const fontSchema = z.strictObject({
-  family: z.string().trim().min(2).max(60).describe("Exact Google Fonts family name."),
-  weights: z.array(z.number().int().min(100).max(900).multipleOf(100)).max(6).optional()
-    .describe("Weights the design uses. Needed for static families; variable families load their full range."),
-  italic: z.boolean().optional().describe("Load the italic style when the design uses it."),
-  fallback: z.enum(["sans-serif", "serif", "monospace"]).describe("Generic family used while the font loads."),
+  family: z
+    .string()
+    .trim()
+    .min(2)
+    .max(60)
+    .describe("Exact Google Fonts family name."),
+  weights: z
+    .array(z.number().int().min(100).max(900).multipleOf(100))
+    .max(6)
+    .optional()
+    .describe(
+      "Weights the design uses. Needed for static families; variable families load their full range.",
+    ),
+  italic: z
+    .boolean()
+    .optional()
+    .describe("Load the italic style when the design uses it."),
+  fallback: z
+    .enum(["sans-serif", "serif", "monospace"])
+    .describe("Generic family used while the font loads."),
 });
 
 export type DirectionFont = z.infer<typeof fontSchema>;
 
 const typographySchema = z.strictObject({
-  display: fontSchema.describe("Headlines and the largest type. Exposed as font-heading."),
-  body: fontSchema.describe("Running text and interface text. Exposed as font-sans."),
-  utility: fontSchema.optional().describe("Optional third face for labels, data, captions or code. Exposed as font-mono."),
-  treatment: prose(80, 1_200).describe("How type carries the hierarchy on this page: the size of the largest and smallest type and the steps between, weights, line-height, letter-spacing, case, measure, and where each face is used. Give real values."),
+  display: fontSchema.describe(
+    "Headlines and the largest type. Exposed as font-display.",
+  ),
+  body: fontSchema.describe(
+    "Running text and interface text. Exposed as font-body.",
+  ),
+  utility: fontSchema
+    .optional()
+    .describe(
+      "Optional third face, only when the design has a real job for one: tabular data, code, or a label voice the identity already has.",
+    ),
+  treatment: prose(80, 1_200).describe(
+    "How type carries the hierarchy on this page: the size of the largest and smallest type and the steps between, weights, line-height, letter-spacing, case, measure, and where each face is used. Give real values.",
+  ),
 });
 
+const rolesSchema = z
+  .strictObject({
+    surface: hex.describe(
+      "The fill behind grouped content such as cards, panels and dialogs. The canvas colour when groups are not filled.",
+    ),
+    surfaceInk: hex.describe("Text on that fill."),
+    muted: hex.describe(
+      "The quiet fill for hover, selected and disabled states and for soft bands.",
+    ),
+    mutedInk: hex.describe(
+      "Secondary text on the canvas and on the surface: captions, hints, metadata.",
+    ),
+    primary: hex.describe("The fill of the primary action."),
+    primaryInk: hex.describe("The label on the primary action."),
+    border: hex.describe("Hairlines and the outline of fields and controls."),
+    ring: hex.describe("The focus outline."),
+    destructive: hex.describe(
+      "Errors and destructive actions, as text on the canvas.",
+    ),
+  })
+  .describe(
+    "The interface colours every control and component uses. Give each one; the builder may not invent colours.",
+  );
+
+const ROLE_TOKENS = {
+  surface: "surface",
+  surfaceInk: "surface-ink",
+  muted: "muted",
+  mutedInk: "muted-ink",
+  primary: "primary",
+  primaryInk: "primary-ink",
+  border: "border",
+  ring: "ring",
+  destructive: "destructive",
+} satisfies Record<keyof z.infer<typeof rolesSchema>, string>;
+
 const colorSchema = z.strictObject({
-  mode: z.enum(["light", "dark"]).describe("Whether the canvas is light or dark."),
+  mode: z
+    .enum(["light", "dark"])
+    .describe("Whether the canvas is light or dark."),
   canvas: hex.describe("The page background."),
   ink: hex.describe("Default text on the canvas."),
-  palette: z.array(paletteColorSchema).min(1).max(10).describe("Every other color the design uses, each named for its job in this design."),
-  strategy: prose(60, 900).describe("How color is distributed: what dominates, what is rare, where the strongest color is allowed, and what never gets color."),
+  roles: rolesSchema,
+  palette: z
+    .array(paletteColorSchema)
+    .min(1)
+    .max(8)
+    .describe(
+      "Every other colour the design uses, each named for its job in this design. The builder can use only these and the interface colours, so include a white or a black when the design needs one.",
+    ),
+  strategy: prose(60, 900).describe(
+    "Which colour is the ground of the first screen, which colours become whole section grounds and roughly how much of the site each covers, and which colour marks the primary action.",
+  ),
 });
 
 const shapeSchema = z.strictObject({
-  radiusPx: z.number().min(0).max(40).optional().describe("Corner radius in px of a standard control and card. Omit when corners are square or differ by surface."),
-  controlHeightPx: z.number().int().min(28).max(72).optional().describe("Height in px of a standard button, field and select. Omit for 40."),
-  treatment: prose(40, 700).describe("Edges, borders, dividers, depth and surface texture: how regions are separated and what, if anything, is elevated."),
+  treatment: prose(40, 700).describe(
+    "Edges, dividers, depth and texture, and how regions and grouped items are told apart.",
+  ),
 });
 
-const referenceSchema = z.strictObject({
-  frame: z.number().int().positive().describe("Number of a composition reference shown in the conversation, in the order it was shown."),
-  borrow: prose(20, 300).describe("The transferable principle taken from it (a proportion, a rhythm, a type relationship), never its content or exact layout."),
+const typeRoleSchema = z.strictObject({
+  role: z.enum(["display", "title", "heading", "body", "caption"]),
+  face: z.enum(["display", "body"]),
+  desktopPx: z.number().min(11).max(200),
+  mobilePx: z.number().min(11).max(120),
+  lineHeight: z.number().min(0.85).max(2),
+  weight: z.number().int().min(100).max(900).multipleOf(100),
+  trackingEm: z.number().min(-0.08).max(0.2),
+  uppercase: z.boolean(),
 });
 
-const exploredSchema = z.strictObject({
-  direction: prose(30, 400).describe("A genuinely different direction that was considered for this brief."),
-  whyNot: prose(20, 300).describe("Why the chosen direction serves this brief better."),
+const systemSchema = z
+  .strictObject({
+    type: z
+      .array(typeRoleSchema)
+      .min(4)
+      .max(5)
+      .describe(
+        "Define the display style for prominent text where the composition calls for it, title for section headings, heading for items, body for running text and navigation, and caption for metadata and labels. Set each role's size, line height and weight together.",
+      ),
+    space: z
+      .strictObject({
+        containerPx: z.number().int().min(640).max(1600),
+        gutterPx: z.number().int().min(12).max(64),
+        sectionPx: z.strictObject({
+          desktop: z.number().int().min(32).max(240),
+          mobile: z.number().int().min(24).max(160),
+        }),
+        groupGapPx: z.number().int().min(8).max(96),
+        itemGapPx: z.number().int().min(2).max(48),
+      })
+      .describe(
+        "Spacing: the content width, the side gutter, the vertical space between sections, the gap between groups and the gap inside a group.",
+      ),
+    nav: z
+      .strictObject({
+        heightPx: z.number().int().min(44).max(120),
+        logoHeightPx: z.number().int().min(16).max(96),
+        linkPx: z.number().min(12).max(20),
+        linkWeight: z.number().int().min(300).max(800).multipleOf(100),
+      })
+      .describe(
+        "The header: its height, the logo's height in it, and the size and weight of its links.",
+      ),
+    button: z
+      .strictObject({
+        heightPx: z.number().int().min(40).max(64),
+        paddingXPx: z.number().int().min(8).max(48),
+        textPx: z.number().min(12).max(20),
+        weight: z.number().int().min(400).max(800).multipleOf(100),
+        radiusPx: z.number().min(0).max(40),
+        borderPx: z.number().min(0).max(4),
+      })
+      .describe(
+        "The one button the site uses. The primary action is filled; a secondary action is the same button without the fill.",
+      ),
+    surface: z
+      .strictObject({
+        separation: z
+          .enum(["space", "fill", "border", "shadow"])
+          .describe(
+            "What sets a grouped item apart from the page: space alone, a filled shape, a hairline border or a soft shadow.",
+          ),
+        radiusPx: z.number().min(0).max(40),
+        borderPx: z.number().min(0).max(4),
+        use: prose(20, 300).describe(
+          "Which content, if any, sits on a surface of its own and which is set straight on the page, in agreement with each section's form.",
+        ),
+      })
+      .describe("How grouped content is held."),
+  })
+  .describe(
+    "The interface system, in exact values. The builder builds every page from it and the finished page is measured against it.",
+  );
+
+type DirectionSystem = z.infer<typeof systemSchema>;
+
+const motionSchema = z.strictObject({
+  moves: z.boolean().describe("Whether the plan includes animation."),
+  plan: prose(1, 700).describe(
+    "Describe the effect, its trigger and what visitors see with reduced motion.",
+  ),
+});
+
+const componentSchema = z.strictObject({
+  name: z.string().min(2).max(60),
+  section: prose(2, 100).describe(
+    "The specific section where the component renders, using its heading or a short identifying name.",
+  ),
+  use: prose(30, 400).describe(
+    "Which of the client's content it carries and what the visitor sees or does with it.",
+  ),
+});
+
+/** How one homepage section is built. Each form is a structure, not a look: what it looks like is still the design's. */
+const sectionForms = {
+  rows: "one item per full-width row, led by text, so items are compared down the page",
+  "card-grid": "repeated items each in its own box, set in columns",
+  board: "a few options side by side as columns, separated by rules or space",
+  split:
+    "two halves with different jobs, such as one large image beside a list or text",
+  "full-bleed":
+    "one picture or colour field across the whole width, with the content set over it",
+  strip: "a single row of pictures or items, uneven or scrolling sideways",
+  carousel: "items shown one or a few at a time and moved through",
+  statement:
+    "one large line or short paragraph of type carries the whole section",
+  feature: "one item given the whole section: its picture and its detail",
+  form: "fields the visitor fills in",
+  accordion: "questions or topics that open in place",
+} as const;
+
+type SectionForm = keyof typeof sectionForms;
+
+const sectionSchema = z.strictObject({
+  name: prose(2, 60).describe(
+    "The section's heading or a short identifying name.",
+  ),
+  holds: prose(10, 300).describe("The client's content it holds."),
+  job: prose(10, 200).describe(
+    "What the visitor does with this content here, in this client's terms.",
+  ),
+  form: z
+    .enum(Object.keys(sectionForms) as [SectionForm, ...SectionForm[]])
+    .describe(
+      `How it is built: ${Object.entries(sectionForms)
+        .map(([form, means]) => `${form} (${means})`)
+        .join("; ")}.`,
+    ),
+  ground: z
+    .string()
+    .trim()
+    .min(3)
+    .max(24)
+    .describe(
+      "The section's background: canvas, a palette colour's name, surface, muted, primary, or photo when a picture fills it.",
+    ),
 });
 
 export const designDirectionSchema = z.strictObject({
-  explored: z.array(exploredSchema).length(2).describe("Two alternative directions you drafted and set aside. They must differ from the chosen one and from each other in structure, not only in color."),
-  concept: prose(80, 900).describe("The idea behind this design: what it wants the audience to feel and understand, and the visual point of view that follows from this specific subject."),
-  signature: prose(40, 500).describe("The one thing a visitor would remember and describe to someone else. It must come from the subject."),
-  composition: prose(150, 2_000).describe("How the requested page is organized: the grid and its proportions, what the first viewport shows, how density and scale change down the page, how regions differ from one another, and where the signature lives."),
-  mobile: prose(40, 600).describe("How the composition reorganizes on a narrow screen, beyond stacking."),
+  identity: prose(120, 1_200).describe(
+    "What the client's own material shows, read literally: the logo's lettering and mark, each colour and how much area it covers, the objects, materials and pictures in it. When the client supplied nothing, the identity you made for them and what it is built from.",
+  ),
+  concept: prose(80, 900).describe(
+    "The idea of this site: what it is, what a visitor sees first and what they can do on it. Name the references or components that fed it, if any did.",
+  ),
+  openingViewport: prose(120, 1_400).describe(
+    "The first screen at 1440×900, exactly as it will be built: everything on it, where each thing sits, how large and on which colour. Quote every word that is rendered.",
+  ),
+  sections: z
+    .array(sectionSchema)
+    .min(3)
+    .max(10)
+    .describe(
+      "The homepage after the first screen, in order: one entry per section.",
+    ),
+  composition: prose(150, 2_400).describe(
+    "The homepage sections listed in sections, in order, in buildable detail: how each is laid out and how large things are. Then each further page: what it is for and how it is laid out.",
+  ),
+  mobile: prose(40, 700).describe(
+    "The same design on a 390×844 phone: the first screen, then how each section changes. Nothing scrolls sideways.",
+  ),
   color: colorSchema,
   typography: typographySchema,
+  system: systemSchema,
   shape: shapeSchema,
-  imagery: prose(40, 900).describe("Art direction for images and illustration: medium, subject, framing, light, color relationship to the palette, and how images are cropped and placed. Name each image the first screen needs and how large it appears. Say so plainly when the design should carry itself with type or product UI instead of images."),
-  motion: prose(30, 500).describe("What moves, when, and why; or why nothing should."),
-  voice: prose(30, 400).describe("How the copy sounds: register, sentence length, what it never says."),
-  avoid: z.array(prose(8, 200)).min(2).max(6).describe("The shortcuts most tempting for this particular brief that would make it look like every other result. Written for this project."),
-  references: z.array(referenceSchema).max(3).default([]).describe("Up to three composition references from the conversation worth keeping for the builder, each with the principle to borrow. Empty when none were shown."),
+  imagery: prose(40, 900).describe(
+    "The builder's image plan. Which supplied images are used as they are, and where. Then each photograph or illustration to make, each a different subject named from the page's content: what is seen and the moment, where the camera is and what is in focus, the light, the area left clear for type, and its crop on desktop and phone. Or how graphics, type or real interface carry the page without pictures.",
+  ),
+  artworkTreatment: prose(12, 400)
+    .nullable()
+    .describe(
+      "How every generated image in the set is shot or drawn, so the set reads as one shoot or one hand: the medium, the lens or drawing technique, the kind of light, and the grain or finish. It is added to every image, so it holds nothing that belongs to one picture: no subjects, no moods and no brand colours. Colour in a picture comes from what is in it. Never page layout, UI controls or text. Use null if no artwork is needed.",
+    ),
+  motion: motionSchema
+    .nullish()
+    .describe("Optional animation notes. Omit or use null for a still design."),
+  components: z
+    .array(componentSchema)
+    .max(6)
+    .default([])
+    .describe(
+      "The interactive components this design is built with, once per component. Empty when the design uses none.",
+    ),
+  clientImages: z
+    .array(z.number().int().positive())
+    .max(12)
+    .default([])
+    .describe(
+      "The numbers of the attached images that the site shows exactly as supplied: a logo, a wordmark, photographs meant for the site. Leave out mock-ups, mood boards, palette sheets and layout references. Empty when there are none.",
+    ),
+  voice: prose(30, 400).describe(
+    "Give the actual primary action label and a sample of supporting copy addressed to the visitor. Instructions to the designer, drafting caveats and content-production notes stay out of visible copy. Express required disclosures in the visitor's terms where they affect a choice.",
+  ),
+  avoid: z
+    .array(prose(8, 200))
+    .max(6)
+    .default([])
+    .describe("Things this design deliberately leaves out, if any."),
 });
 
 export type DesignDirectionInput = z.infer<typeof designDirectionSchema>;
 
-/** The direction as stored in `.bloom/design.json`; `explored` is working material and is not kept. */
-export const storedDirectionSchema = designDirectionSchema.omit({ explored: true });
+/** The direction as stored in `.bloom/design.json`. */
+export const storedDirectionSchema = z.object({
+  ...designDirectionSchema.shape,
+  openingLine: z.string().trim().min(1).max(240).nullable(),
+});
 
 export type DesignDirection = z.infer<typeof storedDirectionSchema>;
 
-/** The direction as it is kept: the director's working alternatives are dropped. */
-export function storedDirection(input: DesignDirectionInput): DesignDirection {
-  const kept: Partial<DesignDirectionInput> = { ...input };
-  delete kept.explored;
-  return storedDirectionSchema.parse(kept);
+/** What designSite submits: the whole design, and the headline on its first screen. */
+export const designSelectionSchema = z.strictObject({
+  direction: designDirectionSchema,
+  openingLine: storedDirectionSchema.shape.openingLine.describe(
+    "Final headline, or null when the subject or interface can introduce itself. Preserve a headline the client explicitly requires. Otherwise write from what this visitor came to see or do. Replace an interchangeable draft slogan with words specific to this offer.",
+  ),
+});
+
+export type DesignSelection = z.infer<typeof designSelectionSchema>;
+
+/** Mechanical problems in the interface system that would break theme or font generation: repeated or missing roles, or weights a static family does not load. */
+export function designSystemProblems(
+  system: DirectionSystem,
+  fonts: ResolvedFonts | null,
+) {
+  const problems: string[] = [];
+  const roles = system.type.map((entry) => entry.role);
+  for (const role of new Set(
+    roles.filter((role, index) => roles.indexOf(role) !== index),
+  ))
+    problems.push(`system.type lists ${role} twice.`);
+  const byRole = new Map(system.type.map((entry) => [entry.role, entry]));
+  if (
+    !(["display", "title", "body", "caption"] as const).every((role) =>
+      byRole.has(role),
+    )
+  ) {
+    problems.push("system.type needs display, title, body and caption.");
+  }
+  if (fonts) {
+    for (const entry of system.type) {
+      const font = fonts[entry.face];
+      if (font.weights && !font.weights.includes(String(entry.weight))) {
+        problems.push(
+          `system.type ${entry.role} uses weight ${entry.weight}, which ${font.family} does not load. Add it to typography.${entry.face}.weights or change it.`,
+        );
+      }
+    }
+    if (
+      fonts.body.weights &&
+      !fonts.body.weights.includes(String(system.nav.linkWeight))
+    ) {
+      problems.push(
+        `system.nav links use weight ${system.nav.linkWeight}, which ${fonts.body.family} does not load. Add it to typography.body.weights or change it.`,
+      );
+    }
+    if (
+      fonts.body.weights &&
+      !fonts.body.weights.includes(String(system.button.weight))
+    ) {
+      problems.push(
+        `system.button text uses weight ${system.button.weight}, which ${fonts.body.family} does not load. Add it to typography.body.weights or change it.`,
+      );
+    }
+  }
+  return problems;
 }
 
-export type FontCatalog = Record<string, { weights: string[]; styles: string[]; subsets?: string[] }>;
+/** Validate the direction that will be written to the project. */
+export function storedDirection(
+  input: z.input<typeof storedDirectionSchema>,
+): DesignDirection {
+  return storedDirectionSchema.parse(input);
+}
 
-export type ResolvedFont = {
+export type FontCatalog = Record<
+  string,
+  { weights: string[]; styles: string[]; subsets?: string[] }
+>;
+
+type ResolvedFont = {
   family: string;
   /** Identifier exported by next/font/google. */
   importName: string;
@@ -103,63 +491,123 @@ export type ResolvedFont = {
   fallback: DirectionFont["fallback"];
 };
 
+const RESERVED_COLOR_NAMES = new Set([
+  "canvas",
+  "ink",
+  ...Object.values(ROLE_TOKENS),
+]);
+
+export function themeColorEntries({
+  canvas,
+  ink,
+  palette,
+  roles,
+}: DesignDirection["color"]): Array<[string, string]> {
+  return [
+    ["canvas", canvas],
+    ["ink", ink],
+    ...palette.flatMap<[string, string]>(({ name, value, on }) => [
+      [name, value],
+      [`on-${name}`, on],
+    ]),
+    ...(Object.keys(ROLE_TOKENS) as Array<keyof typeof ROLE_TOKENS>).map<
+      [string, string]
+    >((role) => [ROLE_TOKENS[role], roles[role]]),
+  ];
+}
+
 /** WCAG AA for running text. A floor for legibility, not a taste rule. */
 const MIN_TEXT_CONTRAST = 4.5;
 
 const rgb = (value: string): Rgb => parseColor(value)!;
 
 function ratio(text: string, surface: string) {
-  return Math.round(contrastRatio(rgb(text), rgb(surface)) * 100) / 100;
+  return contrastRatio(rgb(text), rgb(surface));
 }
+
+const formatRatio = (value: number) => Math.floor(value * 100) / 100;
 
 /** Legibility and naming problems in a direction's colors. Empty when the palette is usable. */
 export function colorProblems(color: DesignDirectionInput["color"]) {
   const problems: string[] = [];
   const canvasIsLight = isLightColor(rgb(color.canvas));
   if (canvasIsLight !== (color.mode === "light")) {
-    problems.push(`color.mode is "${color.mode}" but canvas ${color.canvas} is ${canvasIsLight ? "light" : "dark"}. Make them agree.`);
+    problems.push(
+      `color.mode is "${color.mode}" but canvas ${color.canvas} is ${canvasIsLight ? "light" : "dark"}. Make them agree.`,
+    );
   }
   const base = ratio(color.ink, color.canvas);
   if (base < MIN_TEXT_CONTRAST) {
-    problems.push(`ink ${color.ink} on canvas ${color.canvas} has contrast ${base}:1; text needs at least ${MIN_TEXT_CONTRAST}:1. Adjust the lightness of one of them.`);
+    problems.push(
+      `ink ${color.ink} on canvas ${color.canvas} has contrast ${formatRatio(base)}:1; text needs at least ${MIN_TEXT_CONTRAST}:1. Adjust the lightness of one of them.`,
+    );
+  }
+  const { roles } = color;
+  const pairs: Array<[string, string, string, string, number]> = [
+    [
+      "surfaceInk",
+      roles.surfaceInk,
+      "surface",
+      roles.surface,
+      MIN_TEXT_CONTRAST,
+    ],
+    ["mutedInk", roles.mutedInk, "canvas", color.canvas, MIN_TEXT_CONTRAST],
+    ["mutedInk", roles.mutedInk, "surface", roles.surface, MIN_TEXT_CONTRAST],
+    ["ink", color.ink, "muted", roles.muted, MIN_TEXT_CONTRAST],
+    [
+      "primaryInk",
+      roles.primaryInk,
+      "primary",
+      roles.primary,
+      MIN_TEXT_CONTRAST,
+    ],
+    [
+      "destructive",
+      roles.destructive,
+      "canvas",
+      color.canvas,
+      MIN_TEXT_CONTRAST,
+    ],
+    ["ring", roles.ring, "canvas", color.canvas, 3],
+  ];
+  for (const [textName, text, surfaceName, surface, minimum] of pairs) {
+    const value = ratio(text, surface);
+    if (value < minimum)
+      problems.push(
+        `color.roles: ${textName} ${text} on ${surfaceName} ${surface} has contrast ${formatRatio(value)}:1; it needs at least ${minimum}:1. Adjust the lightness of one of them.`,
+      );
   }
   const seen = new Set(["canvas", "ink"]);
   for (const entry of color.palette) {
-    if (seen.has(entry.name)) problems.push(`palette name "${entry.name}" is used twice. Give each color a name of its own.`);
+    if (RESERVED_COLOR_NAMES.has(entry.name) || entry.name.startsWith("on-"))
+      problems.push(
+        `color.palette: "${entry.name}" is the name of an interface colour. Give this colour its own name.`,
+      );
+    if (entry.name === "white" || entry.name === "black")
+      problems.push(
+        `color.palette: "${entry.name}" cannot be a colour's name here. Name it for its job in this design, such as paper or night.`,
+      );
+    if (seen.has(entry.name))
+      problems.push(
+        `palette name "${entry.name}" is used twice. Give each color a name of its own.`,
+      );
     seen.add(entry.name);
     const value = ratio(entry.on, entry.value);
     if (value < MIN_TEXT_CONTRAST) {
-      problems.push(`palette "${entry.name}": text ${entry.on} on ${entry.value} has contrast ${value}:1; it needs at least ${MIN_TEXT_CONTRAST}:1.`);
+      problems.push(
+        `palette "${entry.name}": text ${entry.on} on ${entry.value} has contrast ${formatRatio(value)}:1; it needs at least ${MIN_TEXT_CONTRAST}:1.`,
+      );
     }
   }
   return problems;
 }
 
-const UNSUPPLIED_PROOF = /\b(?:testimonials?|customer (?:reviews?|quotes?|stories|counts?|logos)|star ratings?|\d(?:\.\d)? stars?|five[- ]star|ratings? (?:row|line|chip|badge|proof)|avatars? (?:\+|and|plus|with) (?:ratings?|stars)|trusted by|loved by|as seen in|(?:social|micro)[- ]?proof|proof (?:rows?|bars?|lines?|strips?|bands?|points?)|logo (?:wall|cloud|row|strip|bar)|(?:row|wall|strip|bar) of (?:\w+ )?(?:wordmarks|logos)|press quotes?|(?:learner|user|member|customer) counts?|learner stories)\b/gi;
-
-/**
- * Proof the page would have to invent. The builder may not fabricate ratings,
- * testimonials, customer counts or logos, so a direction that plans for them
- * cannot be built as written. Empty when the user's own request supplies or
- * asks for such material.
- */
-export function proofProblems(direction: Pick<DesignDirectionInput, "concept" | "signature" | "composition" | "mobile" | "imagery">, request: string) {
-  if (request.match(UNSUPPLIED_PROOF)) return [];
-  const found = new Map<string, string>();
-  for (const field of ["concept", "signature", "composition", "mobile", "imagery"] as const) {
-    for (const match of direction[field].matchAll(UNSUPPLIED_PROOF)) {
-      const phrase = match[0].toLowerCase();
-      if (!found.has(phrase)) found.set(phrase, field);
-    }
-  }
-  if (found.size === 0) return [];
-  const listed = [...found].slice(0, 6).map(([phrase, field]) => `"${phrase}" in ${field}`).join(", ");
-  return [`The direction plans for ${listed}. The request supplies no ratings, testimonials, customer counts or logos, and the builder is not allowed to invent them, so this cannot be built. Remove each one and give that space to something the product can show for itself.`];
-}
-
 function closestFamilies(family: string, catalog: FontCatalog, limit = 5) {
   const target = family.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const words = family.toLowerCase().split(/\s+/).filter((word) => word.length > 2);
+  const words = family
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((word) => word.length > 2);
   return Object.keys(catalog)
     .map((name) => {
       const key = name.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -177,9 +625,14 @@ function closestFamilies(family: string, catalog: FontCatalog, limit = 5) {
 }
 
 /** Resolves a requested family against next/font's Google catalog, or explains why it cannot load. */
-export function resolveFont(font: DirectionFont, catalog: FontCatalog): { font: ResolvedFont } | { problem: string } {
+export function resolveFont(
+  font: DirectionFont,
+  catalog: FontCatalog,
+): { font: ResolvedFont } | { problem: string } {
   const wanted = font.family.trim().toLowerCase();
-  const family = Object.keys(catalog).find((name) => name.toLowerCase() === wanted);
+  const family = Object.keys(catalog).find(
+    (name) => name.toLowerCase() === wanted,
+  );
   if (!family) {
     const close = closestFamilies(font.family, catalog);
     return {
@@ -191,14 +644,20 @@ export function resolveFont(font: DirectionFont, catalog: FontCatalog): { font: 
   const staticWeights = entry.weights.filter((weight) => weight !== "variable");
   let weights: string[] | null = null;
   if (!variable) {
-    const requested = (font.weights ?? []).map(String).filter((weight) => staticWeights.includes(weight));
+    const requested = (font.weights ?? [])
+      .map(String)
+      .filter((weight) => staticWeights.includes(weight));
     if (font.weights && font.weights.length > 0 && requested.length === 0) {
-      return { problem: `"${family}" has no weight ${font.weights.join("/")}. Available weights: ${staticWeights.join(", ")}.` };
+      return {
+        problem: `"${family}" has no weight ${font.weights.join("/")}. Available weights: ${staticWeights.join(", ")}.`,
+      };
     }
     weights = requested.length > 0 ? requested : staticWeights.slice(0, 6);
   }
   const italic = Boolean(font.italic) && entry.styles.includes("italic");
-  const subsets = entry.subsets?.includes("latin") ? ["latin"] : (entry.subsets ?? []).slice(0, 1);
+  const subsets = entry.subsets?.includes("latin")
+    ? ["latin"]
+    : (entry.subsets ?? []).slice(0, 1);
   return {
     font: {
       family,
@@ -211,9 +670,16 @@ export function resolveFont(font: DirectionFont, catalog: FontCatalog): { font: 
   };
 }
 
-export type ResolvedFonts = { display: ResolvedFont; body: ResolvedFont; utility: ResolvedFont | null };
+export type ResolvedFonts = {
+  display: ResolvedFont;
+  body: ResolvedFont;
+  utility: ResolvedFont | null;
+};
 
-export function resolveFonts(typography: DesignDirectionInput["typography"], catalog: FontCatalog): { fonts: ResolvedFonts } | { problems: string[] } {
+export function resolveFonts(
+  typography: DesignDirectionInput["typography"],
+  catalog: FontCatalog,
+): { fonts: ResolvedFonts } | { problems: string[] } {
   const problems: string[] = [];
   const pick = (role: "display" | "body" | "utility") => {
     const spec = typography[role];
@@ -232,31 +698,26 @@ export function resolveFonts(typography: DesignDirectionInput["typography"], cat
   return { fonts: { display, body, utility } };
 }
 
-const upper = (value: string) => toHex(rgb(value));
-
-/** Every color the direction names, by name: `canvas`, `ink` and each palette entry. */
-export function directionColors(direction: Pick<DesignDirection, "color">) {
-  const colors: Record<string, string> = { canvas: upper(direction.color.canvas), ink: upper(direction.color.ink) };
-  for (const entry of direction.color.palette) colors[entry.name] = upper(entry.value);
-  return colors;
-}
-
-const FONT_VARIABLES = { display: "--display-font", body: "--body-font", utility: "--utility-font" } as const;
+const FONT_VARIABLES = {
+  display: "--display-font",
+  body: "--body-font",
+  utility: "--utility-font",
+} as const;
+const FONT_ROLES = ["display", "body", "utility"] as const;
 
 /** The `@theme inline` lines that turn the loaded fonts into `font-display`, `font-body` and `font-utility`. */
 export function fontThemeLines(fonts: ResolvedFonts) {
-  return (["display", "body", "utility"] as const).flatMap((role) => {
+  return FONT_ROLES.flatMap((role) => {
     const font = fonts[role];
-    return font ? [`--font-${role}: var(${FONT_VARIABLES[role]}), ${font.fallback};`] : [];
+    return font
+      ? [`--font-${role}: var(${FONT_VARIABLES[role]}), ${font.fallback};`]
+      : [];
   });
 }
 
-/**
- * How the direction's fonts are loaded with next/font, with weights and subsets already resolved
- * against the catalog. It goes into DESIGN.md as a snippet; the builder puts it in the root layout.
- */
-export function fontLoading(fonts: ResolvedFonts) {
-  const roles = (["display", "body", "utility"] as const).flatMap((role) => {
+/** Writes the workspace's next/font declarations and the class string for the root layout. */
+export function generateFontsTs(fonts: ResolvedFonts) {
+  const roles = FONT_ROLES.flatMap((role) => {
     const font = fonts[role];
     return font ? [{ role, font }] : [];
   });
@@ -264,54 +725,23 @@ export function fontLoading(fonts: ResolvedFonts) {
   const declarations = roles.map(({ role, font }) => {
     const options = [
       // next/font preloads by subset; a family without one is loaded on demand instead.
-      font.subsets.length > 0 ? `subsets: ${JSON.stringify(font.subsets)}` : "preload: false",
+      font.subsets.length > 0
+        ? `subsets: ${JSON.stringify(font.subsets)}`
+        : "preload: false",
       `variable: "${FONT_VARIABLES[role]}"`,
       `display: "swap"`,
       ...(font.weights ? [`weight: ${JSON.stringify(font.weights)}`] : []),
       ...(font.styles ? [`style: ${JSON.stringify(font.styles)}`] : []),
     ];
-    return `const ${role} = ${font.importName}({ ${options.join(", ")} });`;
+    return `export const ${role} = ${font.importName}({ ${options.join(", ")} });`;
   });
   return [
+    "// Written by Bloom from DESIGN.md.",
     `import { ${imports.join(", ")} } from "next/font/google";`,
     "",
     ...declarations,
     "",
-    `// On <html>: className={\`${roles.map(({ role }) => `\${${role}.variable}`).join(" ")}\`}`,
+    `export const fontVariables = [${roles.map(({ role }) => `${role}.variable`).join(", ")}].join(" ");`,
+    "",
   ].join("\n");
-}
-
-/** What the image model renders the first screen from: the director's decisions, not the bare request. */
-export function studyPrompt(direction: DesignDirection, request: string) {
-  const { canvas, ink, palette } = direction.color;
-  const { display, body, utility, treatment } = direction.typography;
-  const named = palette.map((color) => `${color.name} ${color.value} (${color.use})`).join("; ");
-  return [
-    "Render the first screen of this interface as it appears in a desktop browser, already in use. The whole canvas is one live viewport at normal reading scale. Exclude the device, OS status bar and browser chrome. Content may continue below the frame.",
-    "A design director wrote the art direction below for this request. Render exactly what it describes: its composition, proportions, type and color. Do not fall back on the page a product of this kind usually gets, and add nothing it does not ask for.",
-    request.trim() && `User request: ${request.trim()}`,
-    `Idea: ${direction.concept}`,
-    `Signature: ${direction.signature}`,
-    `Composition: ${direction.composition}`,
-    `Color: ${direction.color.mode} canvas ${canvas}, text ${ink}; ${named}. ${direction.color.strategy}`,
-    `Type: display ${display.family}, body ${body.family}${utility ? `, labels ${utility.family}` : ""}. ${treatment}`,
-    `Shape: ${direction.shape.treatment}`,
-    `Imagery: ${direction.imagery}`,
-    `Copy voice: ${direction.voice}`,
-    `Leave out: ${direction.avoid.join("; ")}. Leave out invented endorsements, ratings, awards and customer counts.`,
-  ].filter(Boolean).join("\n");
-}
-
-/** A few words per earlier project, so the director can steer away from repeating itself. */
-export function directionDigest(direction: DesignDirection) {
-  const { canvas, ink, palette } = direction.color;
-  const fonts = [direction.typography.display.family, direction.typography.body.family, direction.typography.utility?.family].filter(Boolean).join(" / ");
-  const first = (text: string, limit: number) => (text.length > limit ? `${text.slice(0, limit).replace(/\s+\S*$/, "")}…` : text);
-  return [
-    `concept: ${first(direction.concept, 220)}`,
-    `signature: ${first(direction.signature, 160)}`,
-    `composition: ${first(direction.composition, 220)}`,
-    `type: ${fonts}`,
-    `color: ${direction.color.mode}; canvas ${canvas}, text ${ink}, palette ${palette.map((color) => color.value).join(" ")}`,
-  ].join("\n  ");
 }

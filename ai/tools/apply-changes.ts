@@ -1,46 +1,198 @@
-import { tool } from "ai";
 import { z } from "zod";
 
-import { FILE_STATUS, STATUS } from "@/ai/message/data-part";
+import { FILE_STATUS, STATUS, type DataPart } from "@/ai/message/data-part";
 import type { ToolParams } from "@/ai/tools";
+import { normalizeProjectPath } from "@/lib/projects/path";
 import { applyProjectChanges } from "@/lib/runtime/runtime-service.server";
+import type {
+  AtomicFileChange,
+  SourceFiles,
+} from "@/lib/runtime/source-files.server";
+import {
+  parseTypeScriptErrorLocations,
+  typeScriptErrorTextFor,
+  type TypeScriptValidationDiagnostic,
+  type TypeScriptValidationReport,
+} from "@/lib/runtime/typecheck-diagnostics";
 import {
   projectPathSchema,
   toolError,
   toolErrorSchema,
-  tscErrorSchema,
-  typeScriptValidationSchema,
 } from "@/ai/tools/schemas";
-import { crowdedComponentFile, validateSourceTextEscaping } from "@/ai/source-change-policy";
-import { lintSourceChange, summarizeViolations, type DesignViolation } from "@/ai/design/lint";
-import { applyChangesInputSchema, groupApplyChanges } from "./apply-changes-input";
-import { buildApplyChangesFiles } from "./apply-changes-output";
+import { isSiteSource } from "@/ai/client-artwork";
+import { projectImageIndex } from "@/ai/generated-assets.server";
+import { imageReferenceNote } from "@/ai/image-references";
+import { tool } from "./tool";
+
+const createFile = z.strictObject({
+  type: z
+    .literal("create")
+    .describe("Create a new file or completely rewrite an existing one."),
+  path: projectPathSchema,
+  content: z.string().describe("Complete file content."),
+});
+
+const replaceFile = z.strictObject({
+  type: z
+    .literal("replace")
+    .describe("Replace exact text in an existing file."),
+  path: projectPathSchema,
+  oldString: z
+    .string()
+    .min(1)
+    .describe(
+      "Exact text to find, including indentation and excluding readFiles line-number prefixes. It must appear exactly once in the current file.",
+    ),
+  newString: z
+    .string()
+    .describe(
+      "Text that replaces oldString; an empty string deletes it. No line-number prefixes.",
+    ),
+});
+
+const deleteFile = z.strictObject({
+  type: z.literal("delete").describe("Delete an existing file."),
+  path: projectPathSchema,
+});
+
+export const applyChangesInputSchema = z.strictObject({
+  changes: z
+    .array(z.discriminatedUnion("type", [createFile, replaceFile, deleteFile]))
+    .min(1)
+    .max(40)
+    .describe(
+      "Array of files to create, exact text to replace, or files to delete.",
+    ),
+});
+
+type ApplyChange = z.infer<typeof applyChangesInputSchema>["changes"][number];
 
 const LINE_NUMBER_PREFIX = /^\s*\d+\t/;
-/** The direction as Bloom saved it; a hand edit would make it disagree with what the director decided. */
-const GENERATED_DESIGN_PATHS = new Set(["DESIGN.md", ".bloom/design.json"]);
 
-function isGeneratedDesignPath(path: string) {
-  return GENERATED_DESIGN_PATHS.has(path);
-}
-
-/** UI files that must wait for `designSite` on a new project. */
-const UI_SOURCE_PATH = /^(?:app\/(?:.*\/)?(?:page|layout)|components\/.+)\.(?:tsx|jsx)$/;
-
-function isUiSourcePath(path: string) {
-  return UI_SOURCE_PATH.test(path);
-}
-
-/** Drops "12\t" prefixes when a model pastes numbered readFiles output back as content. */
+/** Accept numbered excerpts pasted from readFiles. */
 function stripLineNumbers(content: string) {
   const lines = content.split("\n");
-  const numbered = lines.filter((line) => line.length > 0);
-
-  if (numbered.length === 0 || !numbered.every((line) => LINE_NUMBER_PREFIX.test(line))) {
+  if (lines.some((line) => line && !LINE_NUMBER_PREFIX.test(line)))
     return content;
-  }
   return lines.map((line) => line.replace(LINE_NUMBER_PREFIX, "")).join("\n");
 }
+
+export function groupApplyChanges(changes: ApplyChange[]): AtomicFileChange[] {
+  const creates: AtomicFileChange[] = [];
+  const editsByPath = new Map<
+    string,
+    Extract<AtomicFileChange, { type: "edit" }>
+  >();
+  const deletes: AtomicFileChange[] = [];
+  for (const change of changes) {
+    const path = normalizeProjectPath(change.path);
+    if (change.type === "create") {
+      creates.push({
+        type: "create",
+        path,
+        content: stripLineNumbers(change.content),
+      });
+    } else if (change.type === "replace") {
+      const edit = editsByPath.get(path) ?? { type: "edit", path, edits: [] };
+      edit.edits.push({
+        oldString: stripLineNumbers(change.oldString),
+        newString: stripLineNumbers(change.newString),
+      });
+      editsByPath.set(path, edit);
+    } else {
+      deletes.push({ type: "delete", path });
+    }
+  }
+  return [...creates, ...editsByPath.values(), ...deletes];
+}
+
+type AppliedFile = ReturnType<SourceFiles["applyAtomic"]>["files"][number];
+
+type AppliedContent = {
+  path: string;
+  after: string | null;
+};
+
+type ApplyChangesFile = {
+  path: string;
+  status: "success" | "error";
+  addedLines?: number;
+  deletedLines?: number;
+  totalLines?: number;
+  validation?: TypeScriptValidationReport;
+  tscError?: string;
+};
+
+/**
+ * One result per changed file. Validation and diagnostics are attached only
+ * where they help the model repair the change: per file when tsc named that
+ * file, on the first file when the failure has no usable location.
+ */
+export function buildApplyChangesFiles(
+  applied: AppliedFile[],
+  contents: AppliedContent[],
+  diagnostic: TypeScriptValidationDiagnostic,
+): ApplyChangesFile[] {
+  const { validation, tscError: fullTscError } = diagnostic;
+  const showValidation =
+    validation.status !== "passed" && validation.status !== "skipped";
+  const afterByPath = new Map(
+    contents.map((content) => [content.path, content.after]),
+  );
+  const pathsWithErrors = new Set(
+    parseTypeScriptErrorLocations(fullTscError).map(({ path }) => path),
+  );
+
+  const files: ApplyChangesFile[] = applied.map((file) => {
+    const after = afterByPath.get(file.path) ?? null;
+    const output: ApplyChangesFile = {
+      path: file.path,
+      status: "success",
+      ...(file.operation === "created"
+        ? { addedLines: file.addedLines }
+        : file.operation === "deleted"
+          ? { deletedLines: file.deletedLines }
+          : {
+              addedLines: file.addedLines,
+              deletedLines: file.deletedLines,
+            }),
+      ...(after === null ? {} : { totalLines: after.split("\n").length }),
+    };
+    if (validation.status === "failed" && pathsWithErrors.has(file.path)) {
+      const tscError = typeScriptErrorTextFor(fullTscError, file.path);
+      return {
+        ...output,
+        validation,
+        ...(tscError ? { tscError } : {}),
+      };
+    }
+    return output;
+  });
+
+  const changedFileHasErrors = files.some((file) =>
+    pathsWithErrors.has(file.path),
+  );
+  if (
+    showValidation &&
+    (validation.status !== "failed" || !changedFileHasErrors)
+  ) {
+    const first = files[0];
+    if (first) {
+      first.validation = validation;
+      if (fullTscError) first.tscError = fullTscError;
+    }
+  }
+
+  return files;
+}
+
+const typeScriptValidationSchema = z.strictObject({
+  status: z.enum(["skipped", "passed", "failed", "timed-out", "unavailable"]),
+  exitCode: z.number().int().nullable(),
+  durationMs: z.number().int().nonnegative(),
+  timedOut: z.boolean(),
+  outputTruncated: z.boolean(),
+});
 
 const outputFileSchema = z.strictObject({
   path: projectPathSchema,
@@ -56,224 +208,128 @@ const outputFileSchema = z.strictObject({
 const outputSchema = z.strictObject({
   files: z.array(outputFileSchema),
   validation: typeScriptValidationSchema.optional(),
-  tscError: tscErrorSchema.optional(),
-  editNote: z.string().max(1_000).optional(),
-  structureNote: z.string().max(1_000).optional(),
-  designViolations: z.array(z.string()).max(20).optional(),
-  designNote: z.string().max(1_000).optional(),
+  tscError: z.string().max(6_000).nullable().optional(),
+  imageNote: z.string().max(3_000).optional(),
   error: toolErrorSchema.optional(),
 });
 
+const IMAGE_REFERENCE =
+  /\/(?:bloom-generated-assets|api\/assets)\/[^\s"'`)\\]+/g;
+
+/** Written image paths that cannot load: an uninstalled /bloom-generated-assets path or any /api/assets URL in site source. */
+async function imageNoteFor(
+  projectId: string,
+  contents: { path: string; after: string | null }[],
+) {
+  const found = contents.flatMap(({ path, after }) =>
+    after !== null && isSiteSource(path)
+      ? [...new Set(after.match(IMAGE_REFERENCE) ?? [])].map((ref) => ({
+          ref,
+          file: path,
+        }))
+      : [],
+  );
+  if (found.length === 0) return undefined;
+  try {
+    const index = await projectImageIndex(projectId);
+    const installed = new Set(
+      index.flatMap((candidate) =>
+        candidate.localPath ? [candidate.localPath] : [],
+      ),
+    );
+    const problems = found.filter(
+      ({ ref }) => ref.startsWith("/api/assets/") || !installed.has(ref),
+    );
+    return problems.length > 0
+      ? imageReferenceNote(problems, index)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export const applyChanges = ({
   projectId,
-  writer,
+  write,
   signal,
   session,
 }: ToolParams) =>
   tool({
-    description: "Edit project files. Use `create` for a new file or full rewrite, `replace` to swap exact text in an existing file, `delete` to remove a file. One call takes up to 40 changes across any number of files and typechecks once, so send everything one piece of work needs together: all the files of a new page, or every replace a fix touches. Several replace entries may target the same file; they apply in order.",
+    description:
+      "Edit project files in one batch of up to 40 changes. Use create for a new file or a full rewrite, replace for an exact text edit, and delete to remove a file. Replacements to the same file run in order. The batch typechecks once.",
     inputSchema: applyChangesInputSchema,
-
     outputSchema,
-
-    execute: async (
-      { changes: entries },
-      { toolCallId },
-    ) => {
-      const { creates, editsByPath, deletes } = groupApplyChanges(entries);
-      for (const [path, edits] of editsByPath) {
-        editsByPath.set(
-          path,
-          edits.map((edit) => ({
-            oldString: stripLineNumbers(edit.oldString),
-            newString: stripLineNumbers(edit.newString),
-          })),
+    execute: async ({ changes: entries }, { toolCallId }) => {
+      let paths = [...new Set(entries.map(({ path }) => path))];
+      const publish = (data: DataPart["file-changes"]) =>
+        write({
+          id: toolCallId,
+          type: "data-file-changes",
+          data,
+        });
+      const rejectBatch = (reason: unknown) => {
+        const error = toolError(
+          "FILE_CHANGE_REJECTED",
+          reason,
+          "Reread the path and submit corrected changes. For replace, oldString must match the current file exactly once.",
         );
+        const files = paths.map((path) => ({
+          path,
+          status: FILE_STATUS.ERROR,
+          error: error.message,
+        }));
+        publish({
+          status: STATUS.ERROR,
+          files,
+          error: { message: error.message },
+        });
+        return { files, error };
+      };
+
+      let changes: ReturnType<typeof groupApplyChanges>;
+      try {
+        changes = groupApplyChanges(entries);
+      } catch (error) {
+        return rejectBatch(error);
       }
-      let failureCode = "FILE_CHANGE_REJECTED";
-      let failureRecovery =
-        "Reread the exact path and submit the corrected changes. For replace, oldString must match the current file exactly and appear once. Do not guess or retry the same input.";
-
-      const changes = [
-        ...creates.map((change) => ({
-          type: "create" as const,
-          path: change.path,
-          content: stripLineNumbers(change.content),
-        })),
-        ...[...editsByPath].map(([path, edits]) => ({
-          type: "edit" as const,
-          path,
-          edits,
-        })),
-        ...deletes.map((path) => ({
-          type: "delete" as const,
-          path,
-        })),
-      ];
-
-      const labels = changes.map((change) => ({
-        path: change.path,
-        status: FILE_STATUS.PENDING,
-      }));
-
-      writer.write({
-        id: toolCallId,
-        type: "data-file-changes",
-        data: {
-          status: STATUS.LOADING,
-          files: labels,
-        },
+      paths = [...new Set(changes.map(({ path }) => path))];
+      publish({
+        status: STATUS.LOADING,
+        files: paths.map((path) => ({ path, status: FILE_STATUS.PENDING })),
       });
 
+      let result: Awaited<ReturnType<typeof applyProjectChanges>>;
       try {
-        if (changes.some((change) => isGeneratedDesignPath(change.path))) {
-          failureCode = "GENERATED_DESIGN_FILE";
-          failureRecovery =
-            "Leave the direction as written and build from it; a different look needs designSite, not a hand edit.";
-          throw new Error(
-            "Bloom writes DESIGN.md and .bloom/design.json from the design director's direction. Everything else in the project is yours to write.",
-          );
-        }
-
-        if (session.designResultUnread && changes.some((change) => isUiSourcePath(change.path))) {
-          failureCode = "DESIGN_NOT_READ";
-          failureRecovery =
-            "Read the direction designSite just returned, then write the UI from it in your next step.";
-          throw new Error(
-            "designSite was called in this same step, so these files were written before its direction could be read. Build the page from the returned direction.",
-          );
-        }
-
-        if (!session.appliedDirection && changes.some((change) => isUiSourcePath(change.path))) {
-          failureCode = "DESIGN_REQUIRED";
-          failureRecovery =
-            "Call designSite first; it writes the design system and DESIGN.md, then build the UI against that contract.";
-          throw new Error(
-            "This project has no design yet. Call designSite before writing UI files so the page is built from a direction written for it instead of ad-hoc colors and fonts.",
-          );
-        }
-
-        try {
-          validateSourceTextEscaping(
-            [
-              ...creates.map(({ path, content }) => ({ path, text: content })),
-              ...[...editsByPath].flatMap(([path, edits]) => edits.map((edit) => ({ path, text: edit.newString }))),
-            ],
-          );
-        } catch (error) {
-          failureCode = "MALFORMED_SOURCE_ESCAPING";
-          failureRecovery =
-            "Resubmit all changes with normal source quotes and real newlines. The tool input is already JSON-decoded, so do not prefix source quotes with backslashes.";
-          throw error;
-        }
-
-        const { contents, ...result } = await applyProjectChanges(
-          projectId,
-          changes,
-          { signal },
-        );
-
-        session.recordEdit();
-        if (result.validation?.status === "passed") {
-          session.recordTypecheckPassed();
-        }
-        const touchedViolations: DesignViolation[] = [];
-        for (const content of contents) {
-          session.recordPagePath(content.path, content.after !== null);
-          if (!session.baselines.has(content.path)) {
-            session.baselines.set(content.path, content.before);
-          }
-          if (content.after === null) continue;
-          touchedViolations.push(...lintSourceChange({
-            path: content.path,
-            before: session.baselines.get(content.path) ?? null,
-            after: content.after,
-          }));
-        }
-
-        const warning = result.tscError?.slice(0, 500);
-
-        writer.write({
-          id: toolCallId,
-          type: "data-file-changes",
-          data: {
-            status: STATUS.COMPLETE,
-            files: labels.map(({ path }) => ({
-              path,
-              status: FILE_STATUS.SUCCESS,
-            })),
-            ...(warning ? { warning } : {}),
-          },
-        });
-
-        const smallRewrites = contents.filter((content) => {
-          if (content.before === null || content.after === null || !creates.some((create) => create.path === content.path)) return false;
-          const beforeLines = content.before.split("\n");
-          const afterLines = new Set(content.after.split("\n"));
-          const kept = beforeLines.filter((line) => afterLines.has(line)).length;
-          return beforeLines.length >= 20 && kept / beforeLines.length >= 0.7;
-        });
-        const crowded = contents.flatMap((content) => {
-          const now = crowdedComponentFile(content.path, content.after);
-          return now && !crowdedComponentFile(content.path, content.before) ? [`${content.path} (${now.lines} lines, ${now.components} components)`] : [];
-        });
-        const files = buildApplyChangesFiles(
-          result.files,
-          contents,
-          { validation: result.validation, tscError: result.tscError },
-        );
-
-        return {
-          files,
-          validation: result.validation,
-          tscError: result.tscError,
-          ...(smallRewrites.length > 0
-            ? { editNote: `${smallRewrites.map((content) => content.path).join(", ")} kept most lines unchanged. For a few focused changes, send them as replace entries in one call instead of rewriting the file; it is faster and keeps context small.` }
-            : {}),
-          ...(crowded.length > 0
-            ? { structureNote: `${crowded.join(", ")} holds several components in one file. Give each section and each reusable control its own file under components/, keep the page file a Server Component that composes them, and mark only the files that need state with "use client". Split it in one applyChanges call.` }
-            : {}),
-          ...(touchedViolations.length > 0
-            ? {
-              designViolations: summarizeViolations(touchedViolations, 20),
-              designNote:
-                `The changes were saved, but ${touchedViolations.length} line(s) break the design contract. Fix them in your next applyChanges call. Do not finish with design-contract violations.`,
-            }
-            : {}),
-        };
+        result = await applyProjectChanges(projectId, changes, { signal });
       } catch (error) {
-        const message =
-          error instanceof Error
-            ? error.message
-            : "Could not apply changes";
-
-        writer.write({
-          id: toolCallId,
-          type: "data-file-changes",
-          data: {
-            status: STATUS.ERROR,
-            files: labels.map(({ path }) => ({
-              path,
-              status: FILE_STATUS.ERROR,
-              error: message,
-            })),
-            error: { message },
-          },
-        });
-
-        return {
-          files: labels.map(({ path }) => ({
-            path,
-            status: "error" as const,
-            error: message,
-          })),
-          error: toolError(
-            failureCode,
-            error,
-            failureRecovery,
-          ),
-        };
+        signal.throwIfAborted();
+        return rejectBatch(error);
       }
+
+      if (result.changedPaths.length) session.recordEdit();
+      if (result.validation.status === "passed")
+        session.recordTypecheckPassed();
+      publish({
+        status: STATUS.COMPLETE,
+        files: paths.map((path) => ({ path, status: FILE_STATUS.SUCCESS })),
+        ...(result.tscError ? { warning: result.tscError.slice(0, 500) } : {}),
+      });
+
+      const { contents, validation, tscError } = result;
+      for (const { path, after } of contents) {
+        session.recordPagePath(path, after !== null);
+        session.editedPaths.add(path);
+      }
+
+      const imageNote = await imageNoteFor(projectId, contents);
+      return {
+        files: buildApplyChangesFiles(result.files, contents, {
+          validation,
+          tscError,
+        }),
+        validation,
+        tscError,
+        ...(imageNote ? { imageNote: imageNote.slice(0, 3_000) } : {}),
+      };
     },
-    toModelOutput: async ({ output }) => ({ type: "json" as const, value: output }),
   });

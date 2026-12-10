@@ -1,61 +1,63 @@
-import type { UserModelMessage } from "ai";
 import type { DesignDirection } from "@/ai/design/direction";
 
 import type { DesignNotes } from "@/ai/design/design-skill";
+import type { ScrapeAction, SiteSweep } from "@/lib/runtime/web-scrape.server";
 
-export type PreviewShot = { url: string; label: string };
+type PreviewShot = { url: string; label: string };
 
-export type PreviewInteraction = {
+type PreviewProblems = {
+  brokenImages?: string[];
+  horizontalOverflowPx?: number;
+};
+
+type PreviewInteraction = {
   url: string;
+  theme?: "light" | "dark";
   viewport: "mobile" | "tablet" | "desktop";
-  actions: Array<{ selector: string; fill: string | null }>;
-  expectVisible: string;
+  actions: ScrapeAction[];
 };
 
 type PreviewViewport = "desktop" | "mobile";
 
 export class BuildSession {
-  /** The study rendered for the direction being applied; it becomes the saved study once that direction is written. */
-  conceptUrl: string | null = null;
-  appliedConceptUrl: string | null = null;
-  replacedOpening?: UserModelMessage;
-  review: { focus: string; interaction: string | null } | null = null;
+  liveReferences: Array<{ url: string; galleryUrl: string; title: string }> =
+    [];
   readonly previewImages = new Map<PreviewViewport, string[]>();
-  previewText = "";
   /** The project route the builder last captured; finishBuild captures it again after the final edit. */
   previewUrl: string | null = null;
-  /** The last interaction that reached its expected result; finishBuild replays it on the final source. */
+  /** The last interaction whose steps ran; finishBuild replays it on the final source. */
   interaction: PreviewInteraction | null = null;
-  designReferences: DesignNotes["inspiration"] = [];
+  placedArtwork: { name: string; localPath: string }[] = [];
+  requestedReference?: DesignNotes["requestedReference"];
   /** The art direction written for this project, when it has one. */
   appliedDirection: DesignDirection | null = null;
-  /** True once `designSite` applied a design in this run; the finished page then gets a design review. */
+  /** True once `designSite` applied a design in this run. */
   designedThisRun = false;
   /** DESIGN.md as written by the latest `designSite`, handed to the builder with the tool result. */
   designDoc: string | null = null;
-  /** True from `designSite` returning until the model's next step: calls made in the same step could not have read the direction. */
-  designResultUnread = false;
-  /** Model steps left before the run is cut off; tools stop starting work that cannot finish. */
-  stepsLeft = Number.POSITIVE_INFINITY;
-  /** The desktop captures the last design review looked at. */
-  reviewedShots: PreviewShot[] = [];
-  /** How many design reviews this run has already received. */
-  critiqueRounds = 0;
-  /** Whether the latest design review asked for revisions. */
-  revisionsRequested = false;
-  /** File contents before this run first touched them; lint compares against these. */
-  baselines = new Map<string, string | null>();
+  /** Project paths written during this run. */
+  editedPaths = new Set<string>();
+  /** The latest sweep of every page of the site, with the edit version it was taken at. */
+  #siteSweep: { version: number; sweep: SiteSweep } | null = null;
+  /** Why the latest finishBuild did not pass; a run that ends unverified reports it. */
+  lastVerificationFailure: string | null = null;
   /** Increments on every source write; previews are only current for the same version. */
   #editVersion = 0;
-  #previewedVersion: Record<PreviewViewport, number> = { desktop: -1, mobile: -1 };
-  #previewShots: Record<PreviewViewport, PreviewShot[]> = { desktop: [], mobile: [] };
+  #previewedVersion: Record<PreviewViewport, number> = {
+    desktop: -1,
+    mobile: -1,
+  };
+  #previewRoutes: Partial<Record<PreviewViewport, string>> = {};
+  readonly previewProblems: Record<PreviewViewport, PreviewProblems> = {
+    desktop: {},
+    mobile: {},
+  };
   /** The last page route edited in this run; finishBuild verifies it without relying on a design brief. */
   #lastPagePath: string | null = null;
   /** The edit version that passed a full project typecheck. */
   #typecheckedVersion = -1;
   #interactionVersion = -1;
   #verifiedVersion = -1;
-  lastVerificationFailure: string | null = null;
 
   get verificationIsCurrent() {
     return this.#verifiedVersion === this.#editVersion;
@@ -66,6 +68,11 @@ export class BuildSession {
     this.lastVerificationFailure = null;
   }
 
+  recordVerificationFailure(message: string) {
+    this.#verifiedVersion = -1;
+    this.lastVerificationFailure = message.slice(0, 1_600);
+  }
+
   recordEdit() {
     this.#editVersion += 1;
   }
@@ -74,16 +81,30 @@ export class BuildSession {
     return this.#editVersion;
   }
 
-  recordPreview(viewport: PreviewViewport, shots: PreviewShot[] = [], url?: string) {
+  recordPreview(
+    viewport: PreviewViewport,
+    shots: PreviewShot[] = [],
+    url?: string,
+    problems: PreviewProblems = {},
+  ) {
     if (url) this.previewUrl = url;
+    this.#previewRoutes[viewport] = url;
+    this.previewProblems[viewport] = problems;
     this.#previewedVersion[viewport] = this.#editVersion;
-    this.#previewShots[viewport] = shots;
-    this.previewImages.set(viewport, shots.map((shot) => shot.url));
+    this.previewImages.set(
+      viewport,
+      shots.map((shot) => shot.url),
+    );
   }
 
-  /** Screenshots of the latest capture of a viewport, for the design review. */
-  previewShots(viewport: PreviewViewport) {
-    return this.#previewShots[viewport];
+  recordSiteSweep(sweep: SiteSweep) {
+    this.#siteSweep = { version: this.#editVersion, sweep };
+  }
+
+  get currentSiteSweep() {
+    return this.#siteSweep?.version === this.#editVersion
+      ? this.#siteSweep.sweep
+      : null;
   }
 
   recordInteraction(interaction?: PreviewInteraction) {
@@ -119,7 +140,14 @@ export class BuildSession {
     this.#typecheckedVersion = this.#editVersion;
   }
 
-  previewIsCurrent(viewport: PreviewViewport) {
-    return this.#previewedVersion[viewport] === this.#editVersion;
+  invalidateTypecheck() {
+    this.#typecheckedVersion = -1;
+  }
+
+  previewIsCurrent(viewport: PreviewViewport, route?: string) {
+    return (
+      this.#previewedVersion[viewport] === this.#editVersion &&
+      (route === undefined || this.#previewRoutes[viewport] === route)
+    );
   }
 }

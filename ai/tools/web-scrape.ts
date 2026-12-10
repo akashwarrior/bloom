@@ -1,15 +1,30 @@
-import { tool } from "ai";
 import { z } from "zod";
 
+import type { FilePart, TextPart } from "@/ai/model/messages";
 import type { ToolParams } from "@/ai/tools";
-import { scrapeRenderedPage } from "@/lib/runtime/render-page.server";
-import { toolError, toolFailure, toolOutputSchema } from "@/ai/tools/schemas";
 import {
-  resolveGeneratedImageForModel,
-  storeGeneratedImageAsset,
-} from "@/ai/generated-assets.server";
-import { modelAssetFilename } from "@/ai/context/asset-reference";
-import { evenlySelectItems } from "@/ai/context/visual-evidence";
+  scrapeRenderedPage,
+  type RenderedPageScrape,
+} from "@/lib/runtime/web-scrape.server";
+import { toolFailure, toolOutputSchema } from "@/ai/tools/schemas";
+import { storeGeneratedImageAsset } from "@/ai/generated-assets.server";
+import { getAssetIdFromUrl } from "@/lib/assets";
+import { tool } from "./tool";
+
+/** `limit` items spread evenly over the list, always including the last. */
+export function evenlySelectItems<T>(items: readonly T[], limit: number) {
+  const safeLimit = Math.max(0, Math.trunc(limit));
+  if (safeLimit === 0) return [];
+  if (items.length <= safeLimit) return [...items];
+  if (safeLimit === 1) return [items.at(-1)!];
+
+  return Array.from({ length: safeLimit }, (_, index) => {
+    const sourceIndex = Math.round(
+      (index * (items.length - 1)) / (safeLimit - 1),
+    );
+    return items[sourceIndex]!;
+  });
+}
 
 const INITIAL_MODEL_SCREENSHOTS = 10;
 const PUBLIC_REF_SCREENSHOTS = 5;
@@ -37,9 +52,9 @@ const publicOutputSchema = z.strictObject({
 });
 
 const previewOutputSchema = z.strictObject({
-  review: z.object({ focus: z.string(), interaction: z.string().nullable() }).optional(),
-  placeholderLinks: z.array(z.string()).optional(),
-  /** Set when the interaction stopped early or missed its expected result. */
+  brokenImages: z.array(z.string()).max(6).optional(),
+  horizontalOverflowPx: z.number().int().nonnegative().optional(),
+  /** Set when an action cannot run. */
   interactionError: z.string().optional(),
   diagnostics: z.array(browserDiagnosticSchema).max(10).nullable(),
   screenshots: z.array(screenshotSchema).max(INITIAL_MODEL_SCREENSHOTS),
@@ -51,41 +66,109 @@ const outputSchema = toolOutputSchema(
 
 type PreviewContext = Pick<ToolParams, "projectId" | "signal" | "session">;
 
+function pageIsUsable({ status, blocked }: RenderedPageScrape) {
+  return status > 0 && status < 400 && !blocked;
+}
+
+function previewProblems(scrape: RenderedPageScrape) {
+  const { brokenImages, horizontalOverflowPx } = scrape;
+  return { brokenImages, horizontalOverflowPx };
+}
+
 /** Captures a project route without interaction and records it as the current preview of that viewport. */
-export async function capturePreview({ projectId, signal, session }: PreviewContext, url: string, viewport: "desktop" | "mobile") {
+export async function capturePreview(
+  { projectId, signal, session }: PreviewContext,
+  url: string,
+  viewport: "desktop" | "mobile",
+) {
   const version = session.editVersion;
-  const scrape = await scrapeRenderedPage({ projectId, signal, url, theme: "light", viewport });
-  if (scrape.status <= 0 || scrape.status >= 400 || scrape.blocked || !scrape.fullPage) return false;
+  const scrape = await scrapeRenderedPage({
+    projectId,
+    signal,
+    url,
+    theme: "light",
+    viewport,
+  });
+  if (!pageIsUsable(scrape) || !scrape.fullPage) return false;
+  signal.throwIfAborted();
   const asset = await storeGeneratedImageAsset({
-    projectId, filename: "current-preview-full-page.webp", mediaType: scrape.fullPage.mimeType, bytes: scrape.fullPage.bytes,
+    projectId,
+    filename: "current-preview-full-page.webp",
+    mediaType: scrape.fullPage.mimeType,
+    bytes: scrape.fullPage.bytes,
   });
   if (version !== session.editVersion) return false;
-  session.recordPreview(viewport, [{ url: asset.url, label: scrape.fullPage.name }], url);
-  if (viewport === "desktop") session.previewText = scrape.previewText ?? "";
+  session.recordPreview(
+    viewport,
+    [{ url: asset.url, label: scrape.fullPage.name }],
+    url,
+    previewProblems(scrape),
+  );
   return true;
 }
 
-/** Runs the interaction the builder already proved, on the current source. */
-export async function replayInteraction({ projectId, signal, session }: PreviewContext) {
+/** Replays the builder's recorded interaction steps on the current source. */
+export async function replayInteraction({
+  projectId,
+  signal,
+  session,
+}: PreviewContext) {
   const { interaction } = session;
   if (!interaction) return false;
+  const { theme = "light", ...target } = interaction;
   const version = session.editVersion;
-  const scrape = await scrapeRenderedPage({ projectId, signal, theme: "light", ...interaction });
+  const scrape = await scrapeRenderedPage({
+    projectId,
+    signal,
+    theme,
+    ...target,
+  });
   if (scrape.interactionError) throw new Error(scrape.interactionError);
+  if (!pageIsUsable(scrape)) {
+    throw new Error("The preview route is unavailable.");
+  }
   if (version !== session.editVersion) return false;
   session.recordInteraction();
   return true;
 }
 
-export const webScrape = ({
-  projectId,
-  signal,
-  logger,
-  session,
-}: Pick<ToolParams, "projectId" | "signal" | "logger" | "session">) =>
+/** One step of an interaction on a project page. */
+const scrapeActionSchema = z.strictObject({
+  selector: z
+    .string()
+    .trim()
+    .min(1)
+    .max(300)
+    .describe(
+      "CSS selector for a visible control from the project source, such as #email, [data-slot='dialog-trigger'] or input[type='email']; or the control's exact visible text, such as Open account.",
+    ),
+  fill: z
+    .string()
+    .max(400)
+    .nullable()
+    .default(null)
+    .describe("Fill this value, or use null to click the control."),
+  gesture: z
+    .enum(["hover", "drag"])
+    .nullable()
+    .default(null)
+    .describe(
+      "Null clicks the control, or fills it when fill is set. hover moves the pointer onto it; drag presses on it and moves by dragBy.",
+    ),
+  dragBy: z
+    .strictObject({
+      x: z.number().int().min(-2000).max(2000),
+      y: z.number().int().min(-2000).max(2000),
+    })
+    .nullable()
+    .default(null)
+    .describe("How far to drag, in px. Null unless gesture is drag."),
+});
+
+export const webScrape = ({ projectId, signal, session }: PreviewContext) =>
   tool({
     description:
-      "Inspect a rendered page. Pass a project route such as `/` or `/login` to see browser diagnostics and a full-page screenshot. Use viewport `mobile` to inspect the phone layout; ask for desktop and mobile in the same step. Use deep_scrape for content revealed by scrolling. With `actions` it operates the page and shows the state it reaches. A public URL returns fonts, colors and screenshots for a requested reference.",
+      "Inspect a rendered page. A project route returns diagnostics and a page overview, plus the opening and first scroll when the page spans multiple screens. Ask for desktop and mobile in the same step. Use deep_scrape for content revealed by scrolling. With `actions` it operates the page and shows the state it reaches. A public URL returns fonts, colors and screenshots for a requested reference.",
     inputSchema: z.strictObject({
       url: z
         .string()
@@ -98,26 +181,26 @@ export const webScrape = ({
         .enum(["light", "dark"])
         .default("light")
         .describe("Color scheme used while rendering the page."),
-      viewport: z.enum(["mobile", "tablet", "desktop"])
+      viewport: z
+        .enum(["mobile", "tablet", "desktop"])
         .default("desktop")
-        .describe(
-          "Viewport for this capture.",
-        ),
+        .describe("Viewport for this capture."),
       deep_scrape: z
         .boolean()
         .default(false)
         .describe(
           "Scroll the page and attach one screenshot per viewport instead of a single full-page image. Use only for scroll-animated, scroll-revealed, canvas or WebGL pages whose content renders blank or unrevealed in the full-page capture.",
         ),
-      actions: z.array(z.strictObject({
-        selector: z.string().trim().min(1).max(300).describe("CSS selector for a visible control from the project source, such as #email, [data-slot='dialog-trigger'] or input[type='email']; or the control's exact visible text, such as Open account."),
-        fill: z.string().max(400).nullable().describe("Fill this value, or use null to click the control."),
-      })).max(8).default([]).describe("Optional steps on the current project only. Use fictional input to inspect a task's result. Each capture starts in a fresh browser context."),
-      expectVisible: z.string().trim().min(1).max(300).nullable().default(null).describe("For an interaction, what must be visible afterwards: a CSS selector specific to the resulting state, such as [data-slot='dialog-content'] or [role='alert'], or the exact text that state shows."),
+      actions: z
+        .array(scrapeActionSchema)
+        .max(8)
+        .default([])
+        .describe(
+          "Optional steps on the current project only. Use fictional input to inspect a task's result. Each capture starts in a fresh browser context.",
+        ),
     }),
     outputSchema,
-    execute: async ({ url, theme, viewport, deep_scrape, actions, expectVisible: expected }) => {
-      const expectVisible = expected && !/^(?:null|none|undefined)$/i.test(expected) ? expected : null;
+    execute: async ({ url, theme, viewport, deep_scrape, actions }) => {
       try {
         const version = session.editVersion;
         const scrape = await scrapeRenderedPage({
@@ -127,12 +210,11 @@ export const webScrape = ({
           theme,
           viewport,
           deep: deep_scrape,
+          inspectOpening: true,
           actions,
-          expectVisible,
         });
 
-        const pageUnavailable = scrape.status <= 0 || scrape.status >= 400;
-        const pageUsable = !pageUnavailable && !scrape.blocked;
+        const pageUsable = pageIsUsable(scrape);
         if (scrape.targetKind === "public" && !pageUsable) {
           return toolFailure(
             "WEB_SCRAPE_UNAVAILABLE",
@@ -141,38 +223,71 @@ export const webScrape = ({
           );
         }
 
-        const screenshotLabel = scrape.targetKind === "public" ? "public-reference" : "current-preview";
+        const screenshotLabel =
+          scrape.targetKind === "public"
+            ? "public-reference"
+            : "current-preview";
 
         const frames = evenlySelectItems(
           scrape.screenshots,
-          scrape.targetKind === "public" ? PUBLIC_REF_SCREENSHOTS : PREVIEW_SCREENSHOTS,
+          scrape.targetKind === "public"
+            ? PUBLIC_REF_SCREENSHOTS
+            : PREVIEW_SCREENSHOTS,
         );
         if (scrape.fullPage) frames.push(scrape.fullPage);
-        const screenshots = await Promise.all(frames.map(async (frame, index) => {
-          const suffix = frame === scrape.fullPage ? "full-page" : String(index + 1);
-          const asset = await storeGeneratedImageAsset({
-            projectId,
-            filename: `${screenshotLabel}-${suffix}.webp`,
-            mediaType: frame.mimeType,
-            bytes: frame.bytes,
-          });
-          return { name: frame.name, url: asset.url };
-        }));
+        signal.throwIfAborted();
+        const screenshots = await Promise.all(
+          frames.map(async (frame, index) => {
+            const suffix =
+              frame === scrape.fullPage ? "full-page" : String(index + 1);
+            const asset = await storeGeneratedImageAsset({
+              projectId,
+              filename: `${screenshotLabel}-${suffix}.webp`,
+              mediaType: frame.mimeType,
+              bytes: frame.bytes,
+            });
+            return { name: frame.name, url: asset.url };
+          }),
+        );
 
         if (scrape.targetKind === "preview") {
-          if (pageUsable && screenshots.length && version === session.editVersion) {
-            if (actions.length && expectVisible && !scrape.interactionError) session.recordInteraction({ url, viewport, actions, expectVisible });
-            else if (!actions.length && (viewport === "desktop" || viewport === "mobile")) {
-              session.recordPreview(viewport, screenshots.map(frame => ({
-                url: frame.url,
-                label: frame.name,
-              })), url);
-              if (viewport === "desktop") session.previewText = scrape.previewText ?? "";
+          if (
+            pageUsable &&
+            screenshots.length &&
+            version === session.editVersion
+          ) {
+            if (actions.length && !scrape.interactionError) {
+              session.recordInteraction({
+                url,
+                theme,
+                viewport,
+                actions,
+              });
+            } else if (
+              !actions.length &&
+              (viewport === "desktop" || viewport === "mobile")
+            ) {
+              session.recordPreview(
+                viewport,
+                screenshots.map((frame) => ({
+                  url: frame.url,
+                  label: frame.name,
+                })),
+                url,
+                previewProblems(scrape),
+              );
             }
           }
           return {
-            ...(scrape.placeholderLinks?.length ? { placeholderLinks: scrape.placeholderLinks } : {}),
-            ...(scrape.interactionError ? { interactionError: scrape.interactionError } : {}),
+            ...(scrape.brokenImages?.length
+              ? { brokenImages: scrape.brokenImages }
+              : {}),
+            ...(scrape.horizontalOverflowPx
+              ? { horizontalOverflowPx: scrape.horizontalOverflowPx }
+              : {}),
+            ...(scrape.interactionError
+              ? { interactionError: scrape.interactionError }
+              : {}),
             diagnostics: scrape.diagnostics,
             screenshots,
           } satisfies z.infer<typeof previewOutputSchema>;
@@ -187,18 +302,17 @@ export const webScrape = ({
         }
 
         // Keep the public reference so the next direction can cite it.
-        session.designReferences = [{
-          imageId: new URL(scrape.url).hostname,
-          assetUrl: screenshots[0]!.url,
-          number: 1,
-          batch: 1,
-        }];
+        session.requestedReference = {
+          url: scrape.url,
+          screenshotUrl: screenshots[0].url,
+        };
         return {
           fonts: scrape.design?.fonts ?? [],
           colors: scrape.design?.colors ?? [],
           screenshots,
         } satisfies z.infer<typeof publicOutputSchema>;
       } catch (error) {
+        signal.throwIfAborted();
         return toolFailure(
           "WEB_SCRAPE_FAILED",
           error,
@@ -208,7 +322,7 @@ export const webScrape = ({
         );
       }
     },
-    toModelOutput: async ({ input, output }) => {
+    toModelOutput: ({ input, output }) => {
       if ("error" in output) {
         return { type: "text" as const, value: JSON.stringify(output) };
       }
@@ -216,78 +330,45 @@ export const webScrape = ({
       const publicCapture = "fonts" in output;
       const interacted = Boolean(input.actions?.length);
       const fullPageCapture =
-        !interacted && input.deep_scrape !== true && output.screenshots.length <= 1;
+        !interacted &&
+        input.deep_scrape !== true &&
+        output.screenshots.length <= 1;
       const evidence = publicCapture
         ? { url: input.url, fonts: output.fonts, colors: output.colors }
         : {
-          url: input.url, viewport: input.viewport, interacted, diagnostics: output.diagnostics,
-          ...(output.interactionError ? { interactionFailed: output.interactionError } : {}),
-          ...(output.placeholderLinks?.length ? {
-            linksPointingToHash: output.placeholderLinks,
-            review: "These visible links target only #. Inspect their handlers. Remove each nonfunctional link or give it the requested behavior before finishing. A link that only prevents the default click has no behavior.",
-          } : {}),
-        };
+            url: input.url,
+            viewport: input.viewport,
+            interacted,
+            diagnostics: output.diagnostics,
+            ...(output.brokenImages?.length
+              ? { brokenImages: output.brokenImages }
+              : {}),
+            ...(output.horizontalOverflowPx
+              ? { horizontalOverflowPx: output.horizontalOverflowPx }
+              : {}),
+            ...(output.interactionError
+              ? { interactionFailed: output.interactionError }
+              : {}),
+          };
 
-      const images = output.screenshots.map((screenshot, index) => ({
-        label: fullPageCapture
+      const value: Array<TextPart | FilePart> = [
+        { type: "text", text: JSON.stringify(evidence) },
+      ];
+      output.screenshots.forEach((screenshot, index) => {
+        const assetId = getAssetIdFromUrl(screenshot.url);
+        if (!assetId) return;
+        const label = fullPageCapture
           ? "Full page"
           : publicCapture
             ? `Screenshot ${index + 1}/${output.screenshots.length}: ${screenshot.name}`
-            : `Preview screenshot ${index + 1}/${output.screenshots.length}: ${screenshot.name}`,
-        url: screenshot.url,
-        filename: fullPageCapture ? "full-page.webp" : `screenshot-${index + 1}.webp`,
-      }));
-
-      if (images.length === 0) {
-        return {
-          type: "text" as const,
-          value: JSON.stringify(evidence),
-        };
-      }
-
-      try {
-        const resolvedImages = await Promise.all(
-          images.map(async (image) => ({
-            image,
-            resolved: await resolveGeneratedImageForModel(projectId, image.url),
-          })),
+            : `Preview screenshot ${index + 1}/${output.screenshots.length}: ${screenshot.name}`;
+        value.push(
+          { type: "text", text: label },
+          { type: "file", mediaType: "image/webp", assetId },
         );
-
-        await logger.write("web_scrape.model_evidence_prepared", {
-          targetKind: publicCapture ? "public" : "preview",
-          fileCount: resolvedImages.length,
-        });
-
-        return {
-          type: "content" as const,
-          value: [
-            { type: "text" as const, text: JSON.stringify(evidence) },
-            ...resolvedImages.flatMap(({ image, resolved }) => [
-              { type: "text" as const, text: image.label },
-              {
-                type: "file" as const,
-                data: { type: "data" as const, data: resolved.data },
-                mediaType: resolved.mediaType,
-                filename: modelAssetFilename(
-                  resolved.assetId,
-                  image.filename,
-                ),
-              },
-            ]),
-          ],
-        };
-      } catch (error) {
-        return {
-          type: "text" as const,
-          value: JSON.stringify({
-            ...evidence,
-            error: toolError(
-              "WEB_SCRAPE_SCREENSHOTS_DELIVERY_FAILED",
-              error,
-              "Retry the capture.",
-            ),
-          }),
-        };
-      }
+      });
+      return value.length > 1
+        ? { type: "content" as const, value }
+        : { type: "text" as const, value: JSON.stringify(evidence) };
     },
   });

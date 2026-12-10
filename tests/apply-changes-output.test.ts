@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildApplyChangesFiles } from "../ai/tools/apply-changes-output.ts";
+import { buildApplyChangesFiles } from "../ai/tools/apply-changes.ts";
 
 const passed = {
   status: "passed" as const,
@@ -21,7 +21,14 @@ const failed = {
 
 test("reports created and deleted files without validation noise", () => {
   const created = buildApplyChangesFiles(
-    [{ path: "app/page.tsx", operation: "created", addedLines: 3, deletedLines: 0 }],
+    [
+      {
+        path: "app/page.tsx",
+        operation: "created",
+        addedLines: 3,
+        deletedLines: 0,
+      },
+    ],
     [{ path: "app/page.tsx", after: "one\ntwo\nthree" }],
     { validation: passed, tscError: null },
   );
@@ -35,7 +42,14 @@ test("reports created and deleted files without validation noise", () => {
   ]);
 
   const deleted = buildApplyChangesFiles(
-    [{ path: "app/old.tsx", operation: "deleted", addedLines: 0, deletedLines: 7 }],
+    [
+      {
+        path: "app/old.tsx",
+        operation: "deleted",
+        addedLines: 0,
+        deletedLines: 7,
+      },
+    ],
     [{ path: "app/old.tsx", after: null }],
     { validation: passed, tscError: null },
   );
@@ -52,9 +66,24 @@ test("attaches each tsc error to its own file", () => {
   ].join("\n");
   const files = buildApplyChangesFiles(
     [
-      { path: "app/page.tsx", operation: "edited", addedLines: 1, deletedLines: 0 },
-      { path: "components/hero.tsx", operation: "edited", addedLines: 1, deletedLines: 0 },
-      { path: "app/layout.tsx", operation: "edited", addedLines: 1, deletedLines: 0 },
+      {
+        path: "app/page.tsx",
+        operation: "edited",
+        addedLines: 1,
+        deletedLines: 0,
+      },
+      {
+        path: "components/hero.tsx",
+        operation: "edited",
+        addedLines: 1,
+        deletedLines: 0,
+      },
+      {
+        path: "app/layout.tsx",
+        operation: "edited",
+        addedLines: 1,
+        deletedLines: 0,
+      },
     ],
     [
       { path: "app/page.tsx", after: "one\ntwo\nthree" },
@@ -81,7 +110,14 @@ test("attaches unattributed and timeout errors to the first file", () => {
   const tscError =
     "TypeScript check exited with code 2. The source changes were preserved.\ncomponents/unrelated.tsx(4,1): error TS2304: Cannot find name 'x'.";
   const files = buildApplyChangesFiles(
-    [{ path: "app/page.tsx", operation: "edited", addedLines: 1, deletedLines: 1 }],
+    [
+      {
+        path: "app/page.tsx",
+        operation: "edited",
+        addedLines: 1,
+        deletedLines: 1,
+      },
+    ],
     [{ path: "app/page.tsx", after: "one" }],
     { validation: failed, tscError },
   );
@@ -89,9 +125,17 @@ test("attaches unattributed and timeout errors to the first file", () => {
   assert.equal(files[0]?.validation?.status, "failed");
   assert.equal(files[0]?.tscError, tscError);
 
-  const timeoutError = "TypeScript check timed out. The source changes were preserved.";
+  const timeoutError =
+    "TypeScript check timed out. The source changes were preserved.";
   const timedOut = buildApplyChangesFiles(
-    [{ path: "app/page.tsx", operation: "edited", addedLines: 1, deletedLines: 1 }],
+    [
+      {
+        path: "app/page.tsx",
+        operation: "edited",
+        addedLines: 1,
+        deletedLines: 1,
+      },
+    ],
     [{ path: "app/page.tsx", after: "one" }],
     {
       validation: {

@@ -3,8 +3,8 @@ import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 
 process.env.MUSE_API_KEY = "image-generation-test";
-const { generateProjectImage } = await import("../ai/muse-image.ts");
-const { imageModel: model } = await import("../ai/ember.ts");
+const { generateProjectImage } = await import("../ai/image-generation.ts");
+const { imageModel: model } = await import("../ai/config.ts");
 
 const concurrency = 6;
 const imageResponse = () =>

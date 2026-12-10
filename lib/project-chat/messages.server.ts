@@ -1,16 +1,112 @@
 import "server-only";
-import { safeValidateUIMessages } from "ai";
-import { ChatMessageRole } from "@/generated/prisma/enums";
+import { isDeepStrictEqual } from "node:util";
+import { AssetStatus, ChatMessageRole } from "@/generated/prisma/enums";
 import { Prisma } from "@/generated/prisma/client";
 import type { MessageBoundary } from "@/ai/context/checkpoint";
-import { metadataSchema } from "@/ai/message/metadata";
-import { dataPartSchemas } from "@/ai/message/data-part";
+import type { FilePart, ModelMessage, TextPart } from "@/ai/model/messages";
+import { validateUserInputResponse } from "@/ai/tools/request-user-input";
+import type { RequestTraceLogger } from "@/ai/trace-logger.server";
 import { getAssetIdFromUrl } from "@/lib/assets";
-import { getMessageFiles, visibleAssistantParts } from "@/lib/project-chat/message";
+import { describeSelections } from "@/lib/design-mode/selection";
+import { getMessageFiles } from "@/lib/project-chat/message";
 import prisma from "@/lib/prisma";
+import { publishProjectHead } from "@/lib/projects/source.server";
+import type { RuntimeFile } from "@/lib/runtime/protocol";
 
-import { getChatBranch, submissionSchema } from "./branch";
+import { withoutActivityDetails } from "./activity";
 import type { ProjectChatMessage } from "./protocol";
+
+type StoredModelRow = {
+  role: ChatMessageRole;
+  parts: unknown;
+  metadata: unknown;
+  modelParts: unknown;
+};
+
+/** A user message as the model reads it: its text, attachments, and the elements it selected in the preview. */
+export function userModelMessage(
+  message: Pick<ProjectChatMessage, "parts" | "metadata">,
+  files: RuntimeFile[],
+): ModelMessage {
+  const content: Array<TextPart | FilePart> = [];
+  for (const part of message.parts) {
+    if (part.type === "text" && part.text)
+      content.push({ type: "text", text: part.text });
+    if (part.type === "file") {
+      const assetId = getAssetIdFromUrl(part.url);
+      if (assetId)
+        content.push({
+          type: "file",
+          assetId,
+          mediaType: part.mediaType,
+          filename: part.filename,
+        });
+    }
+  }
+  const selections = message.metadata?.selections;
+  if (selections?.length)
+    content.push({ type: "text", text: describeSelections(selections, files) });
+  return { role: "user", content };
+}
+
+/**
+ * A stored message as the model replays it: exactly what was sent and received. A user message is
+ * stored with the turn context it was first sent with, so the provider's cached prefix still matches.
+ */
+export function rowModelMessages(row: StoredModelRow): ModelMessage[] {
+  if (row.modelParts) return row.modelParts as ModelMessage[];
+  if (row.role === ChatMessageRole.ASSISTANT) return [];
+  return [
+    userModelMessage(
+      {
+        parts: row.parts as ProjectChatMessage["parts"],
+        metadata: row.metadata as ProjectChatMessage["metadata"],
+      },
+      [],
+    ),
+  ];
+}
+
+/**
+ * The answers the user gave to the agent's questions at the end of a turn, as the tool results the
+ * model reads before it continues.
+ */
+export function answeredQuestions(
+  modelParts: ModelMessage[],
+  parts: ProjectChatMessage["parts"],
+): ModelMessage | null {
+  const answered = new Set(
+    modelParts.flatMap((message) =>
+      message.role === "tool"
+        ? message.content.map((part) => part.toolCallId)
+        : [],
+    ),
+  );
+  const results = parts.flatMap((part) =>
+    part.type === "tool-requestUserInput" &&
+    part.state === "output-available" &&
+    !answered.has(part.toolCallId)
+      ? [
+          {
+            type: "tool-result" as const,
+            toolCallId: part.toolCallId,
+            toolName: "requestUserInput",
+            output: { type: "json" as const, value: part.output },
+          },
+        ]
+      : [],
+  );
+  return results.length ? { role: "tool", content: results } : null;
+}
+
+const oldestFirst = [
+  { createdAt: "asc" },
+  { id: "asc" },
+] satisfies Prisma.ChatMessageOrderByWithRelationInput[];
+const newestFirst = [
+  { createdAt: "desc" },
+  { id: "desc" },
+] satisfies Prisma.ChatMessageOrderByWithRelationInput[];
 
 export async function getProjectMessages(
   projectId: string,
@@ -24,51 +120,14 @@ export async function getProjectMessages(
       project: { userId },
       ...(before ? messageBoundaryFilter(before, "before") : {}),
     },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    orderBy: oldestFirst,
     select: { id: true, role: true, parts: true, metadata: true },
   });
 
-  return messages.map((row) => {
-    const message = toProjectChatMessage(row);
-    return message.role === "assistant" ? { ...message, parts: visibleAssistantParts(message.parts) } : message;
-  });
+  return messages.map(toProjectChatMessage);
 }
 
-export function getInitialProjectMessages(projectId: string, userId: string) {
-  return prisma.$transaction(async (tx) => {
-    const run = await tx.chatRun.findFirst({
-      where: {
-        projectId,
-        project: { userId },
-        status: "RUNNING",
-        leaseExpiresAt: { gt: new Date() },
-      },
-      select: {
-        submission: true,
-        targetMessage: { select: { id: true, projectId: true, createdAt: true } },
-      },
-    });
-    const submission = submissionSchema.safeParse(run?.submission);
-    const branch = submission.success ? getChatBranch(submission.data) : undefined;
-    const target = run?.targetMessage;
-    if (!branch || target?.id !== branch.messageId || target.projectId !== projectId) {
-      return getProjectMessages(projectId, userId, tx);
-    }
-
-    const prefix = await getProjectMessages(projectId, userId, tx, target);
-    return branch.editedMessage ? [...prefix, branch.editedMessage] : prefix;
-  }, { isolationLevel: "RepeatableRead" });
-}
-
-export const storedMessageSelect = {
-  id: true,
-  role: true,
-  parts: true,
-  metadata: true,
-  modelParts: true,
-} as const;
-
-export function messageBoundaryFilter(
+function messageBoundaryFilter(
   boundary: MessageBoundary,
   direction: "before" | "after",
 ) {
@@ -76,7 +135,11 @@ export function messageBoundaryFilter(
 
   return {
     OR: [
-      { createdAt: before ? { lt: boundary.createdAt } : { gt: boundary.createdAt } },
+      {
+        createdAt: before
+          ? { lt: boundary.createdAt }
+          : { gt: boundary.createdAt },
+      },
       {
         createdAt: boundary.createdAt,
         id: before ? { lt: boundary.id } : { gt: boundary.id },
@@ -98,6 +161,78 @@ export function messageAssetIds(messages: ProjectChatMessage[]) {
   ];
 }
 
+export async function persistUserMessage(
+  tx: Prisma.TransactionClient,
+  projectId: string,
+  message: ProjectChatMessage,
+  edit?: { boundary: MessageBoundary; revisionId: string | null },
+) {
+  const assetIds = messageAssetIds([message]);
+  if (assetIds.length) {
+    const claimed = await tx.asset.updateMany({
+      where: { id: { in: assetIds }, projectId, status: AssetStatus.READY },
+      data: { claimedAt: new Date() },
+    });
+    if (claimed.count !== assetIds.length)
+      throw new Error("One or more attachments are unavailable");
+  }
+
+  const data = {
+    parts: message.parts as unknown as Prisma.InputJsonValue,
+    metadata:
+      message.metadata === undefined
+        ? Prisma.DbNull
+        : (message.metadata as Prisma.InputJsonValue),
+  };
+  if (edit) {
+    // Publish the edit and its source baseline together before generation starts.
+    await deleteMessageBranch(tx, projectId, edit.boundary, false);
+    await tx.chatMessage.update({ where: { id: message.id, projectId }, data });
+    const head = await tx.project.findUniqueOrThrow({
+      where: { id: projectId },
+      select: { currentRevisionId: true },
+    });
+    await publishProjectHead(
+      tx,
+      projectId,
+      head.currentRevisionId,
+      edit.revisionId,
+    );
+    return;
+  }
+
+  const existing = await tx.chatMessage.findUnique({
+    where: { id: message.id },
+    select: {
+      id: true,
+      createdAt: true,
+      projectId: true,
+      role: true,
+      parts: true,
+      metadata: true,
+    },
+  });
+  if (!existing) {
+    await tx.chatMessage.create({
+      data: { id: message.id, projectId, role: ChatMessageRole.USER, ...data },
+    });
+    return;
+  }
+  if (
+    existing.projectId !== projectId ||
+    existing.role !== ChatMessageRole.USER ||
+    !isDeepStrictEqual(existing.parts, message.parts) ||
+    !isDeepStrictEqual(existing.metadata ?? null, message.metadata ?? null)
+  ) {
+    throw new Error("Message already exists");
+  }
+  const newer = await tx.chatMessage.findFirst({
+    where: { projectId, ...messageBoundaryFilter(existing, "after") },
+    select: { id: true },
+  });
+  if (newer) throw new Error("This message already has a later turn");
+}
+
 export async function deleteMessageBranch(
   tx: Prisma.TransactionClient,
   projectId: string,
@@ -116,73 +251,161 @@ export async function deleteMessageBranch(
   // An edited message keeps its row, so the attempts made on its earlier text are detached here.
   if (!includeBoundary) {
     await tx.chatRun.updateMany({
-      where: { projectId, targetMessageId: boundary.id, status: { in: ["FAILED", "STOPPED"] } },
+      where: {
+        projectId,
+        targetMessageId: boundary.id,
+        status: { in: ["FAILED", "STOPPED"] },
+      },
       data: { targetMessageId: null },
     });
   }
   // The message relation clears retry targets when their branch is removed.
   await tx.chatRun.updateMany({
-    where: { projectId, targetMessageId: null, submission: { not: Prisma.DbNull } },
+    where: {
+      projectId,
+      targetMessageId: null,
+      submission: { not: Prisma.DbNull },
+    },
     data: { submission: Prisma.DbNull },
   });
 }
 
-function toProjectChatMessage(row: { id: string; role: ChatMessageRole; parts: unknown; metadata: unknown }): ProjectChatMessage {
+/** A stored message as the chat shows it: a reply without its runs' activity, which the chat loads when it is opened. */
+function toProjectChatMessage(row: {
+  id: string;
+  role: ChatMessageRole;
+  parts: unknown;
+  metadata: unknown;
+}): ProjectChatMessage {
   const parts = row.parts as ProjectChatMessage["parts"];
   return {
     id: row.id,
     role: row.role === ChatMessageRole.USER ? "user" : "assistant",
-    parts,
-    ...(row.metadata != null ? { metadata: row.metadata as ProjectChatMessage["metadata"] } : {}),
+    parts:
+      row.role === ChatMessageRole.ASSISTANT
+        ? withoutActivityDetails(parts)
+        : parts,
+    ...(row.metadata != null
+      ? { metadata: row.metadata as ProjectChatMessage["metadata"] }
+      : {}),
   };
 }
 
-export async function parseStoredMessages(
-  rows: (Parameters<typeof toProjectChatMessage>[0] & { modelParts?: unknown })[],
-  errorMessage: string,
-): Promise<ProjectChatMessage[]> {
-  // Branch and checkpoint boundaries can leave no messages to validate.
-  if (rows.length === 0) return [];
-  const validation = await safeValidateUIMessages<ProjectChatMessage>({
-    messages: rows.map(row => toProjectChatMessage({ ...row, parts: row.modelParts ?? row.parts })),
-    metadataSchema,
-    dataSchemas: dataPartSchemas,
+export async function stageUserInputContinuation(
+  projectId: string,
+  submittedMessage: ProjectChatMessage,
+  logger: RequestTraceLogger,
+): Promise<ProjectChatMessage | null> {
+  const reject = async (reason: string, data?: Record<string, unknown>) => {
+    await logger.write("message.continuation_rejected", {
+      messageId: submittedMessage.id,
+      detail: reason,
+      ...data,
+    });
+    return null;
+  };
+
+  if (submittedMessage.role !== "assistant") return reject("not-assistant");
+
+  const storedRecord = await prisma.chatMessage.findFirst({
+    where: { projectId },
+    orderBy: newestFirst,
+    select: { id: true, role: true, parts: true, metadata: true },
   });
-  if (!validation.success) throw new Error(errorMessage);
-  return validation.data;
+  if (
+    storedRecord?.id !== submittedMessage.id ||
+    storedRecord.role !== ChatMessageRole.ASSISTANT
+  ) {
+    return reject("questionnaire-is-not-latest");
+  }
+  // The stored reply with every part, so the run continues it rather than its chat view.
+  const storedMessage: ProjectChatMessage = {
+    id: storedRecord.id,
+    role: "assistant",
+    parts: storedRecord.parts as ProjectChatMessage["parts"],
+  };
+
+  // Earlier requestUserInput calls in this assistant message are already
+  // answered, and the client resends them with every continuation.
+  const pendingToolCallIds = new Set(
+    storedMessage.parts.flatMap((part) =>
+      part.type === "tool-requestUserInput" && part.state === "input-available"
+        ? [part.toolCallId]
+        : [],
+    ),
+  );
+
+  if (pendingToolCallIds.size === 0) return reject("no-pending-input");
+
+  const submittedOutputs = new Map(
+    submittedMessage.parts.flatMap((part) =>
+      part.type === "tool-requestUserInput" &&
+      part.state === "output-available" &&
+      pendingToolCallIds.has(part.toolCallId)
+        ? [[part.toolCallId, part.output] as const]
+        : [],
+    ),
+  );
+
+  if (submittedOutputs.size !== pendingToolCallIds.size) {
+    return reject("answers-incomplete", {
+      pendingToolCallIds: [...pendingToolCallIds],
+      answeredToolCallIds: [...submittedOutputs.keys()],
+    });
+  }
+
+  const parts = storedMessage.parts.map((part) => {
+    if (
+      part.type !== "tool-requestUserInput" ||
+      part.state !== "input-available" ||
+      !submittedOutputs.has(part.toolCallId)
+    ) {
+      return part;
+    }
+
+    return {
+      ...part,
+      state: "output-available" as const,
+      output: validateUserInputResponse(
+        part.input,
+        submittedOutputs.get(part.toolCallId),
+      ),
+    };
+  });
+
+  return { ...storedMessage, parts };
 }
 
-export async function getCanonicalMessages(
+type StoredMessageRow = {
+  id: string;
+  createdAt: Date;
+  role: ChatMessageRole;
+  parts: unknown;
+  metadata: unknown;
+  modelParts: unknown;
+};
+
+/** The project's stored messages between two boundaries, in conversation order. */
+export function getStoredMessages(
   projectId: string,
-  options: {
-    role?: ChatMessageRole;
-    latest?: boolean;
-    before?: MessageBoundary;
-    after?: MessageBoundary;
-    errorMessage: string;
-  },
-): Promise<ProjectChatMessage[]> {
-  const { role, before, after, errorMessage, latest } = options;
-  const order = latest ? "desc" : "asc";
-  const storedMessages = await prisma.chatMessage.findMany({
+  { before, after }: { before?: MessageBoundary; after?: MessageBoundary } = {},
+): Promise<StoredMessageRow[]> {
+  return prisma.chatMessage.findMany({
     where: {
       projectId,
-      ...(role ? { role } : {}),
-      ...((before || after)
-        ? {
-          AND: [
-            ...(before
-              ? [messageBoundaryFilter(before, "before")]
-              : []),
-            ...(after ? [messageBoundaryFilter(after, "after")] : []),
-          ],
-        }
-        : {}),
+      AND: [
+        ...(before ? [messageBoundaryFilter(before, "before")] : []),
+        ...(after ? [messageBoundaryFilter(after, "after")] : []),
+      ],
     },
-    orderBy: [{ createdAt: order }, { id: order }],
-    ...(latest ? { take: 1 } : {}),
-    select: storedMessageSelect,
+    orderBy: oldestFirst,
+    select: {
+      id: true,
+      createdAt: true,
+      role: true,
+      parts: true,
+      metadata: true,
+      modelParts: true,
+    },
   });
-
-  return parseStoredMessages(storedMessages, errorMessage);
 }

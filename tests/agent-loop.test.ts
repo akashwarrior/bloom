@@ -3,7 +3,7 @@ import test from "node:test";
 import { z } from "zod";
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 
-import { setModelClient, type ModelRequest } from "../ai/ember.ts";
+import { setModelClient, type ModelRequest } from "../ai/config.ts";
 import { runLoop } from "../ai/loop.ts";
 import type { ModelMessage } from "../ai/model/messages.ts";
 import { tool } from "../ai/tools/tool.ts";

@@ -1,4 +1,3 @@
-import { auth } from "@/lib/auth";
 import "server-only";
 
 import prisma from "@/lib/prisma";
@@ -102,10 +101,4 @@ export async function listUserProjects(
     projects: page,
     nextCursor: rows.length > limit ? page.at(-1)!.id : null,
   };
-}
-
-/** The signed-in user's project, or null when there is no session or the project is not theirs. */
-export async function getRequestProject(request: Request, projectId: string) {
-  const session = await auth.api.getSession({ headers: request.headers });
-  return session ? getOwnedProject(projectId, session.user.id) : null;
 }

@@ -4,8 +4,9 @@ import test from "node:test";
 import {
   MAX_ASSETS_PER_CALL,
   generateAssetInputSchema,
+  generationPrompt,
   validateGenerateAssetInput,
-} from "../ai/tools/generate-asset-input.ts";
+} from "../ai/tools/generate-asset.ts";
 
 function parse(assets: unknown[]) {
   return generateAssetInputSchema.parse({ assets });
@@ -27,12 +28,8 @@ test("applies defaults to a batch", () => {
 });
 
 test("requires a prompt and unique names", () => {
-  assert.throws(() =>
-    parse([{ name: "empty" }]),
-  );
-  assert.throws(() =>
-    parse([{ name: "empty", prompt: "   " }]),
-  );
+  assert.throws(() => parse([{ name: "empty" }]));
+  assert.throws(() => parse([{ name: "empty", prompt: "   " }]));
 
   const duplicateNames = parse([
     { name: "same", prompt: "One" },
@@ -45,9 +42,7 @@ test("requires a prompt and unique names", () => {
 });
 
 test("enforces kebab-case names and the batch limit", () => {
-  assert.throws(() =>
-    parse([{ name: "Hero Orbit", prompt: "x" }]),
-  );
+  assert.throws(() => parse([{ name: "Hero Orbit", prompt: "x" }]));
   assert.throws(() => parse([]));
   assert.throws(() =>
     parse(
@@ -68,14 +63,23 @@ test("enforces kebab-case names and the batch limit", () => {
   assert.equal(validateGenerateAssetInput(input), null);
 });
 
-test("asset prompts preserve framing and transparency over a placement surface", async () => {
-  const { generationPrompt } = await import("../ai/asset-prompt.ts");
-  const input = generateAssetInputSchema.parse({ assets: [{ name: "hero", prompt: "Tin on the right with room for the headline" }] }).assets[0]!;
+test("asset prompts preserve framing and transparency over a placement surface", () => {
+  const input = generateAssetInputSchema.parse({
+    assets: [
+      { name: "hero", prompt: "Tin on the right with room for the headline" },
+    ],
+  }).assets[0]!;
   const surface = "#ff0088";
-  assert.doesNotMatch(generationPrompt(input, null), /brand palette|flat background/i);
+  assert.doesNotMatch(
+    generationPrompt(input, null),
+    /brand palette|flat background/i,
+  );
   assert.match(generationPrompt(input, surface), /Tin on the right/);
   assert.match(generationPrompt(input, surface), /#ff0088/);
-  const transparent = generationPrompt({ ...input, transparent: true }, surface);
+  const transparent = generationPrompt(
+    { ...input, transparent: true },
+    surface,
+  );
   assert.match(transparent, /transparent background/);
   assert.doesNotMatch(transparent, /flat background|cropped close/);
 });

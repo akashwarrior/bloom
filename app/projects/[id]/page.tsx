@@ -2,7 +2,7 @@ import { notFound, redirect } from "next/navigation";
 
 import { ProjectChat } from "@/components/project-chat";
 import { getServerSession } from "@/lib/auth";
-import { getInitialProjectMessages } from "@/lib/project-chat/messages.server";
+import { getProjectChatSnapshot } from "@/lib/project-chat/run.server";
 import { getOwnedProject } from "@/lib/projects/access.server";
 
 type ProjectPageProps = {
@@ -17,7 +17,7 @@ export default async function ProjectPage({ params }: ProjectPageProps) {
   const project = await getOwnedProject(id, session.user.id);
   if (!project) notFound();
 
-  const initialMessages = getInitialProjectMessages(project.id, session.user.id);
+  const initialMessages = getProjectChatSnapshot(project.id, session.user.id, { includeRunningMessages: true }).then(snapshot => snapshot?.messages ?? []);
 
   return (
     <ProjectChat

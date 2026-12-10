@@ -6,11 +6,11 @@ const errorSchema = z.object({
   message: z.string(),
 });
 
-export enum STATUS {
-  LOADING = "LOADING",
-  COMPLETE = "COMPLETE",
-  ERROR = "ERROR",
-}
+export const STATUS = {
+  LOADING: "LOADING",
+  COMPLETE: "COMPLETE",
+  ERROR: "ERROR",
+} as const;
 
 export const FILE_STATUS = {
   PENDING: "pending",
@@ -32,18 +32,16 @@ const fileChangesSchema = z.object({
 });
 
 export const dataPartSchemas = {
-  run: z.object({ id: z.uuid(), requestId: z.uuid(), branch: chatBranchSchema.optional() }),
-  activity: z.object({ runId: z.uuid(), startedAt: z.number(), finishedAt: z.number().nullable(), hasDetails: z.boolean().optional() }),
-  "context-usage": z.object({
-    used: z.number(),
-    limit: z.number(),
-    model: z.string().optional(),
-    breakdown: z.object({
-      input: z.number(),
-      cached: z.number(),
-      output: z.number(),
-      reasoning: z.number(),
-    }).optional(),
+  run: z.object({
+    id: z.uuid(),
+    requestId: z.uuid(),
+    branch: chatBranchSchema.optional(),
+  }),
+  activity: z.object({
+    runId: z.uuid(),
+    startedAt: z.number(),
+    finishedAt: z.number().nullable(),
+    hasDetails: z.boolean().optional(),
   }),
   "context-compaction": z.object({
     sourceTokenCount: z.number().int().nonnegative(),
@@ -55,7 +53,7 @@ export const dataPartSchemas = {
     processed: z.number().int().nonnegative(),
     total: z.number().int().positive(),
   }),
-  "shell": z.object({
+  shell: z.object({
     commandId: z.string().optional(),
     command: z.string(),
     args: z.array(z.string()),

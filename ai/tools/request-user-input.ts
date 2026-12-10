@@ -1,4 +1,4 @@
-import { tool } from "ai";
+import { tool } from "./tool";
 import { z } from "zod";
 
 const questionIdSchema = z
@@ -29,7 +29,9 @@ const questionSchema = z
     allowFreeText: z
       .boolean()
       .default(true)
-      .describe("Whether the user may provide an answer outside the listed choices."),
+      .describe(
+        "Whether the user may provide an answer outside the listed choices.",
+      ),
   })
   .superRefine((question, ctx) => {
     if (!question.options && !question.allowFreeText) {
@@ -50,7 +52,9 @@ const userInputRequestSchema = z
       .array(questionSchema)
       .min(1)
       .max(3)
-      .describe("Only questions that block a materially correct implementation."),
+      .describe(
+        "Only questions that block a materially correct implementation.",
+      ),
   })
   .superRefine(({ questions }, ctx) => {
     const ids = questions.map((question) => question.id);
@@ -113,10 +117,9 @@ export function validateUserInputResponse(
   return response;
 }
 
-export const requestUserInput = () =>
-  tool({
-    description:
-      "Pause and ask the user up to three concise questions when an unresolved choice would materially change the implementation or external authorization is required. Ask before any mutation and never call this alongside another tool. Prefer one recommended option first, include concrete tradeoffs, and do not ask for details that can be safely inferred. The client supplies the result and resumes the agent.",
-    inputSchema: userInputRequestSchema,
-    outputSchema: userInputResponseSchema,
-  });
+export const requestUserInput = tool({
+  description:
+    "Pause and ask the user up to three concise questions when an unresolved choice would materially change the implementation or external authorization is required. Ask before any mutation and never call this alongside another tool. Prefer one recommended option first, include concrete tradeoffs, and do not ask for details that can be safely inferred. The client supplies the result and resumes the agent.",
+  inputSchema: userInputRequestSchema,
+  outputSchema: userInputResponseSchema,
+});

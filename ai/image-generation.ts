@@ -1,36 +1,62 @@
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { createOpenAI } from "@ai-sdk/openai";
-import { APICallError, generateImage } from "ai";
+import { APIConnectionError, APIError } from "openai";
+import type { ImagesResponse } from "openai/resources/images";
+import sharp from "sharp";
 
+import { sniffImageType } from "../lib/assets.ts";
 import type { RequestTraceLogger } from "./trace-logger.server.ts";
-import { imageModel, metaApi } from "./config.ts";
-import { CAPACITY_RETRIES, CAPACITY_RETRY_MS, isModelCapacityError } from "./model-capacity-policy.ts";
+import { imageModel, metaClient } from "./config.ts";
+
+/** A rate limit clears with time, so a failed image is tried again after this long. */
+const CAPACITY_RETRY_MS = 30_000;
+/** How many times an image waits and is tried again before it is reported as failed. */
+const CAPACITY_RETRIES = 4;
+
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/** Returns true only for provider capacity/rate-limit failures worth waiting out. */
+export function isModelCapacityError(error: unknown, depth = 0): boolean {
+  if (depth > 4) return false;
+  const record = objectValue(error);
+  const statusCode = record.statusCode ?? record.status;
+  if (statusCode === 429) return true;
+
+  const message =
+    typeof record.message === "string"
+      ? record.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (
+    /\b(?:429|resource exhausted|resource has been exhausted|quota)\b/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
+
+  return record.cause !== undefined
+    ? isModelCapacityError(record.cause, depth + 1)
+    : false;
+}
 
 const imageRequestTimeoutMs = 180_000;
 const imageConcurrency = 6;
 const transientRetryMs = 2_000;
 
-// The SDK names several source images `image[]`; Meta only accepts `image[0]`, `image[1]` and so on.
-const muse = createOpenAI({
-  ...metaApi,
-  fetch: (input, init) => {
-    const form = init?.body instanceof FormData ? init.body : null;
-    const images = form?.getAll("image[]") ?? [];
-    if (!form || images.length === 0) return fetch(input, init);
-    const body = new FormData();
-    for (const [key, value] of form) if (key !== "image[]") body.append(key, value);
-    images.forEach((image, index) => body.append(`image[${index}]`, image));
-    return fetch(input, { ...init, body });
-  },
-});
-const model = muse.image(imageModel);
 const slots = new EventTarget();
 let active = 0;
 /** Until when no request starts after the provider reported a rate limit. */
 let coolUntil = 0;
 
-type ImageRequest = Pick<Parameters<typeof generateImage>[0], "prompt" | "aspectRatio"> & {
+type ImageRequest = {
+  prompt: string | { text: string; images: Uint8Array[] };
+  aspectRatio?: `${number}:${number}`;
   abortSignal: AbortSignal;
 };
 type ImageTrace = Pick<RequestTraceLogger, "write">;
@@ -43,6 +69,80 @@ function sizeFor(aspectRatio: ImageRequest["aspectRatio"]) {
   return `${Math.round(width * scale)}x${Math.round(height * scale)}` as const;
 }
 
+/** The types the image model reads and writes; anything else is converted to PNG first. */
+function imageMediaType(
+  bytes: Uint8Array,
+): "image/png" | "image/jpeg" | "image/webp" | undefined {
+  const type = sniffImageType(bytes);
+  return type === "image/gif" ? undefined : type;
+}
+
+class EmptyImageError extends Error {}
+
+async function createImage(
+  prompt: ImageRequest["prompt"],
+  size: string | undefined,
+  signal: AbortSignal,
+) {
+  const client = metaClient();
+  const options = { maxRetries: 0, signal };
+  let response: ImagesResponse;
+  if (typeof prompt === "string" || prompt.images.length === 0) {
+    response = await client.images.generate(
+      {
+        model: imageModel,
+        prompt: typeof prompt === "string" ? prompt : prompt.text,
+        output_format: "webp",
+        size,
+      },
+      options,
+    );
+  } else {
+    // The SDK's convenience method encodes arrays as image[]. Meta expects indexed fields.
+    const body = new FormData();
+    body.set("model", imageModel);
+    body.set("prompt", prompt.text);
+    body.set("output_format", "webp");
+    if (size) body.set("size", size);
+    for (const [index, bytes] of prompt.images.entries()) {
+      const detectedType = imageMediaType(bytes);
+      const source = detectedType
+        ? bytes
+        : await sharp(bytes).rotate().png().toBuffer();
+      signal.throwIfAborted();
+      const field = prompt.images.length === 1 ? "image" : `image[${index}]`;
+      const mediaType = detectedType ?? "image/png";
+      body.append(
+        field,
+        new Blob([Uint8Array.from(source)], { type: mediaType }),
+        `source-${index}.${mediaType.split("/")[1]}`,
+      );
+    }
+    response = await client.post<ImagesResponse>("/images/edits", {
+      ...options,
+      body,
+    });
+  }
+  const image = response.data?.[0];
+  if (!image) throw new EmptyImageError("Meta returned no generated image");
+  let uint8Array: Uint8Array;
+  if (image.b64_json) {
+    uint8Array = new Uint8Array(Buffer.from(image.b64_json, "base64"));
+  } else if (image.url) {
+    const download = await fetch(image.url, { signal });
+    if (!download.ok)
+      throw new EmptyImageError(
+        `Could not download the generated image (${download.status})`,
+      );
+    uint8Array = new Uint8Array(await download.arrayBuffer());
+  } else {
+    throw new EmptyImageError("Meta returned an empty generated image");
+  }
+  const mediaType = imageMediaType(uint8Array);
+  if (!mediaType) throw new EmptyImageError("Meta returned no supported image");
+  return { bytes: uint8Array, mediaType };
+}
+
 /** One request. A batch shares a fixed number of slots, and nothing starts while a rate limit is resting. */
 async function requestImage(
   { prompt, aspectRatio, abortSignal }: ImageRequest,
@@ -53,27 +153,32 @@ async function requestImage(
   for (;;) {
     const restMs = coolUntil - Date.now();
     if (restMs > 0) await sleep(restMs, undefined, { signal: abortSignal });
-    else if (active >= imageConcurrency) await once(slots, "release", { signal: abortSignal });
+    else if (active >= imageConcurrency)
+      await once(slots, "release", { signal: abortSignal });
     else break;
   }
   abortSignal.throwIfAborted();
   active++;
 
   try {
-    await logger?.write("model.image_started", { modelId: imageModel, assetIndex, attempt });
+    await logger?.write("model.image_started", {
+      modelId: imageModel,
+      assetIndex,
+      attempt,
+    });
     const deadline = AbortSignal.timeout(imageRequestTimeoutMs);
     try {
-      return await generateImage({
-        model,
+      return await createImage(
         prompt,
-        size: sizeFor(aspectRatio),
-        providerOptions: { openai: { outputFormat: "webp" } },
-        maxRetries: 0,
-        abortSignal: AbortSignal.any([abortSignal, deadline]),
-      });
+        sizeFor(aspectRatio),
+        AbortSignal.any([abortSignal, deadline]),
+      );
     } catch (error) {
       abortSignal.throwIfAborted();
       deadline.throwIfAborted();
+      // Set the cooldown before waking workers waiting for a slot.
+      if (isModelCapacityError(error))
+        coolUntil = Date.now() + CAPACITY_RETRY_MS;
       throw error;
     }
   } finally {
@@ -83,8 +188,15 @@ async function requestImage(
 }
 
 function isTransientFailure(error: unknown) {
-  return (error instanceof Error && (error.name === "TimeoutError" || error.name === "AI_NoImageGeneratedError"))
-    || (APICallError.isInstance(error) && error.isRetryable);
+  return (
+    error instanceof EmptyImageError ||
+    error instanceof APIConnectionError ||
+    (error instanceof Error && error.name === "TimeoutError") ||
+    (error instanceof APIError &&
+      (error.status === 408 ||
+        error.status === 409 ||
+        (error.status ?? 0) >= 500))
+  );
 }
 
 /**
@@ -92,7 +204,11 @@ function isTransientFailure(error: unknown) {
  * again, because it clears with time and not with fast retries. A timeout, an
  * empty response or a server error is tried once more.
  */
-export async function generateProjectImage(request: ImageRequest, assetIndex: number, logger?: ImageTrace) {
+export async function generateProjectImage(
+  request: ImageRequest,
+  assetIndex: number,
+  logger?: ImageTrace,
+) {
   let rateLimits = 0;
   let failures = 0;
   for (let attempt = 0; ; attempt++) {
@@ -102,12 +218,23 @@ export async function generateProjectImage(request: ImageRequest, assetIndex: nu
       request.abortSignal.throwIfAborted();
       if (isModelCapacityError(error)) {
         if (rateLimits++ >= CAPACITY_RETRIES) throw error;
-        coolUntil = Date.now() + CAPACITY_RETRY_MS;
-        await logger?.write("model.capacity_backoff", { modelId: imageModel, assetIndex, attempt, delayMs: CAPACITY_RETRY_MS });
+        await logger?.write("model.capacity_backoff", {
+          modelId: imageModel,
+          assetIndex,
+          attempt,
+          delayMs: CAPACITY_RETRY_MS,
+        });
       } else {
         if (!isTransientFailure(error) || failures++ >= 1) throw error;
-        await logger?.write("model.image_retry", { modelId: imageModel, assetIndex, attempt, error });
-        await sleep(transientRetryMs, undefined, { signal: request.abortSignal });
+        await logger?.write("model.image_retry", {
+          modelId: imageModel,
+          assetIndex,
+          attempt,
+          error,
+        });
+        await sleep(transientRetryMs, undefined, {
+          signal: request.abortSignal,
+        });
       }
     }
   }

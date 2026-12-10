@@ -3,7 +3,7 @@ import {
   themeColorEntries,
   type DesignDirection,
   type ResolvedFonts,
-} from "./brief.ts";
+} from "./direction.ts";
 
 /** The ui-sdk layer is declared first so project styles beat its behaviour CSS; its look sits in `components`, under utilities. */
 const STYLESHEET_IMPORTS = [

@@ -1,11 +1,47 @@
-import { tool } from "ai";
+import fontData from "next/dist/compiled/@next/font/dist/google/font-data.json" with { type: "json" };
 import { z } from "zod";
 
+import { FILE_STATUS, STATUS, type DataPart } from "@/ai/message/data-part";
 import type { ToolParams } from "@/ai/tools";
-import { toolFailure, toolOutputSchema, typeScriptValidationSchema, tscErrorSchema } from "@/ai/tools/schemas";
-import { runDesignAgent } from "@/ai/design-agent";
-import { resolveGeneratedImageForModel } from "@/ai/generated-assets.server";
-import { modelAssetFilename } from "@/ai/context/asset-reference";
+import {
+  toolFailure,
+  toolOutputSchema,
+  type toolError,
+} from "@/ai/tools/schemas";
+import {
+  colorProblems,
+  designSelectionSchema,
+  designSystemProblems,
+  resolveFonts,
+  storedDirection,
+  type DesignDirection,
+  type DesignSelection,
+  type FontCatalog,
+  type ResolvedFonts,
+} from "@/ai/design/direction";
+import type { LiveReferenceSource } from "@/ai/design/live-references";
+import { writeDesignSystem } from "@/ai/design/write-design-system.server";
+import { requestImages } from "@/ai/model/messages";
+import { reuseUploadedArtwork } from "@/ai/generated-assets.server";
+import { materializeGeneratedProjectAssets } from "@/lib/runtime/runtime-service.server";
+import { getAssetUrl } from "@/lib/assets";
+import { tool } from "./tool";
+
+const GOOGLE_FONT_CATALOG = fontData as FontCatalog;
+
+type DesignContext = Pick<
+  ToolParams,
+  "projectId" | "signal" | "write" | "logger" | "session"
+>;
+
+type PreparedDesign = {
+  direction: DesignDirection;
+  fonts: ResolvedFonts;
+};
+
+type DesignOutput =
+  | { status: "applied"; files: string[] }
+  | { status: "error"; error: ReturnType<typeof toolError> };
 
 const outputSchema = toolOutputSchema(
   z.strictObject({
@@ -13,112 +49,248 @@ const outputSchema = toolOutputSchema(
     designDoc: z.literal("DESIGN.md"),
     replacedExistingDesign: z.boolean(),
     files: z.array(z.string()),
-    validation: typeScriptValidationSchema,
-    tscError: tscErrorSchema,
-    warnings: z.array(z.string()),
     /** The full DESIGN.md, so the builder starts from the direction without another read. */
     brief: z.string(),
-    /** Project image URL of the first screen rendered from the direction, when one could be made. */
-    study: z.string().nullable(),
+    suppliedImages: z.array(
+      z.object({
+        name: z.string(),
+        reference_url: z.string(),
+        localPath: z.string().optional(),
+      }),
+    ),
   }),
 );
 
-/**
- * New builds and full redesigns. Runs the nested design director, which
- * studies the request and what the main agent says the screen must contain, writes an art
- * direction for this project and applies it (tokens, fonts, DESIGN.md) before the main model builds the page. The main model receives
- * the written direction.
- */
-export const designSite = (context: Pick<ToolParams, "projectId" | "signal" | "writer" | "logger" | "session">) => {
-  let failures = 0;
+const focusSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(800)
+  .describe(
+    "Who arrives at the entry screen, in what state, and what they need there. Separate later screens and signed-in content from the entry. For a working product, specify the first real step a visitor can perform. Include only content the brief supplies or implies.",
+  );
+
+const inputSchema = designSelectionSchema.extend({
+  focus: focusSchema,
+});
+
+function prepareDesign(
+  input: DesignSelection,
+  imageCount: number,
+): PreparedDesign | { failure: ReturnType<typeof toolFailure> } {
+  const fonts = resolveFonts(input.direction.typography, GOOGLE_FONT_CATALOG);
+  const problems = [
+    ...colorProblems(input.direction.color),
+    ...("problems" in fonts ? fonts.problems : []),
+    ...designSystemProblems(
+      input.direction.system,
+      "fonts" in fonts ? fonts.fonts : null,
+    ),
+    ...input.direction.clientImages
+      .filter((number) => number > imageCount)
+      .map(
+        (number) =>
+          `clientImages: there is no attached image number ${number}; the client attached ${imageCount}.`,
+      ),
+  ];
+
+  if ("fonts" in fonts && problems.length === 0) {
+    return {
+      fonts: fonts.fonts,
+      direction: storedDirection({
+        ...input.direction,
+        openingLine: input.openingLine,
+      }),
+    };
+  }
+
+  return {
+    failure: toolFailure(
+      "DESIGN_DIRECTION_INVALID",
+      problems.join(" "),
+      "Fix the listed colors or font names and call designSite again.",
+    ),
+  };
+}
+
+async function applyDesign(
+  { projectId, signal, write, session }: DesignContext,
+  toolCallId: string,
+  { direction, fonts }: PreparedDesign,
+  liveReferences: LiveReferenceSource[],
+): Promise<DesignOutput> {
+  const publish = (data: DataPart["file-changes"]) =>
+    write({
+      id: toolCallId,
+      type: "data-file-changes",
+      data,
+    });
+  let plannedPaths: string[] = [];
+  try {
+    const { paths, contents, brief } = await writeDesignSystem({
+      projectId,
+      signal,
+      notes: {
+        requestedReference: session.requestedReference,
+        liveReferences,
+      },
+      direction,
+      fonts,
+      onPlanned: (paths) => {
+        plannedPaths = paths;
+        publish({
+          status: STATUS.LOADING,
+          files: paths.map((path) => ({ path, status: FILE_STATUS.PENDING })),
+        });
+      },
+    });
+    for (const content of contents) {
+      session.editedPaths.add(content.path);
+    }
+    session.recordEdit();
+    session.appliedDirection = direction;
+    session.designedThisRun = true;
+    session.designDoc = brief;
+    publish({
+      status: STATUS.COMPLETE,
+      files: paths.map((path) => ({ path, status: FILE_STATUS.SUCCESS })),
+    });
+    return { status: "applied", files: paths };
+  } catch (error) {
+    signal.throwIfAborted();
+    const failure = toolFailure(
+      "DESIGN_APPLY_FAILED",
+      error,
+      "If the message names fonts, change them. For a transient service failure, submit the same direction once more.",
+    );
+    if (plannedPaths.length) {
+      const { message } = failure.error;
+      publish({
+        status: STATUS.ERROR,
+        files: plannedPaths.map((path) => ({
+          path,
+          status: FILE_STATUS.ERROR,
+          error: message,
+        })),
+        error: { message },
+      });
+    }
+    return failure;
+  }
+}
+
+async function installArtwork(
+  { projectId, signal, logger }: DesignContext,
+  artwork: ReturnType<typeof requestImages>,
+  selected: number[],
+) {
+  const chosen = selected.flatMap((number) => artwork[number - 1] ?? []);
+  const placed = new Map<string, { name: string; localPath: string }>();
+  if (!chosen.length) return placed;
+
+  try {
+    const originals = await Promise.all(
+      chosen.map((image) => reuseUploadedArtwork(projectId, image)),
+    );
+    await materializeGeneratedProjectAssets(
+      projectId,
+      originals.map(({ assetId }) => assetId),
+      signal,
+    );
+    chosen.forEach(({ assetId, name }, index) => {
+      placed.set(assetId, { name, localPath: originals[index].localPath });
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    await logger.write("design_site.artwork_install_failed", { error });
+  }
+  return placed;
+}
+
+export const designSite = (context: DesignContext) => {
+  const { session, signal, logger } = context;
+
   return tool({
     description:
-      "New builds and full redesigns. Runs Bloom's design director: it studies the user's request, attachments, what you say the screen has to contain and any captured evidence, and writes an art direction for this project: the idea, the composition of the requested page, a palette, typefaces and how they are set, shape and control size, imagery, motion and voice. Bloom saves it as DESIGN.md and generates nothing else: the stylesheet, theme and layout are yours to write from it. Returns the full direction and a study of the first screen rendered from it; nothing needs to be read again afterwards. Call it by itself: files written in the same step are rejected, because they could not have followed the direction. Calling it when a design already exists replaces the direction; use it only when the user rejects the current design or asks for a redesign, never for an edit. It does not choose the page route, name the brand or write copy; you do.",
-    inputSchema: z.strictObject({
-      focus: z.string().trim().min(1).max(800).describe("What the visitor is here to do and what this screen has to contain for that: the real content, data and controls, most important first. Name only content the request supplies or implies, never ratings, customer counts, logos or testimonials nobody provided. Leave the look and the arrangement to the director; a layout written here limits what it can design."),
-      interaction: z.string().trim().min(1).max(300).nullable().describe("Choose one primary action and its observable result. For an external service choose a locally testable state. Use null for a purely presentational experience."),
-    }),
+      "New builds and full redesigns. Submit the finished design. Bloom validates color contrast, Google Fonts and client artwork indices, then writes DESIGN.md and the theme. Call it by itself after searching for references.",
+    inputSchema,
     outputSchema,
-    execute: async (review, { messages }) => {
-      const { session, signal, writer, logger, projectId } = context;
-      if (failures >= 2) {
-        return toolFailure(
-          "DESIGN_SITE_RETRY_LIMIT",
-          "Design setup failed twice during this run.",
-          "Report the last failure and leave the workspace available for the user to retry.",
-        );
-      }
+    execute: async (input, { messages, toolCallId }) => {
+      const replacedExistingDesign = Boolean(session.appliedDirection);
+      const artwork = requestImages(messages);
       try {
-        const replacedExistingDesign = Boolean(session.appliedDirection);
+        const result = await logger.measurePhase(
+          "designSite.apply_design",
+          async () => {
+            const prepared = prepareDesign(
+              { direction: input.direction, openingLine: input.openingLine },
+              artwork.length,
+            );
+            if ("failure" in prepared) return prepared.failure;
+            return applyDesign(
+              context,
+              toolCallId,
+              prepared,
+              session.liveReferences,
+            );
+          },
+        );
 
-        const run = await runDesignAgent({
-          projectId,
-          signal,
-          writer,
-          logger,
-          session,
-          messages,
-          focus: review.focus,
-        });
-
-        if (!run.result || run.result.status !== "applied") {
-          failures++;
-          const detail = (run.error
-            ? run.error
-            : run.result?.status === "error"
-              ? run.result.error.message
-              : run.text || "The design director finished without an applied design.").slice(0, 1_800);
-
+        if (result.status === "error") {
+          if (result.error.code === "DESIGN_DIRECTION_INVALID") return result;
           return toolFailure(
             "DESIGN_SITE_INCOMPLETE",
-            new Error(detail),
-            "Call designSite once more. If it still fails, report the failure instead of building without a direction.",
+            result.error.message.slice(0, 1_800),
+            "Retry designSite once. If it still fails, report the failure before building.",
           );
         }
 
-        if (!session.appliedDirection) {
-          failures++;
-          return toolFailure(
-            "DESIGN_SITE_INCOMPLETE",
-            new Error("The design tool reported success but no design was stored."),
-            "Retry designSite once.",
-          );
-        }
-
-        failures = 0;
-        session.review = review;
-        session.designResultUnread = true;
+        const placed = await logger.measurePhase(
+          "designSite.artwork_install",
+          () => installArtwork(context, artwork, input.direction.clientImages),
+        );
+        const suppliedImages = artwork.map(({ name, assetId }) => ({
+          name,
+          reference_url: getAssetUrl(assetId),
+          localPath: placed.get(assetId)?.localPath,
+        }));
+        session.placedArtwork = [...placed.values()];
         session.previewImages.clear();
         return {
           status: "success" as const,
           designDoc: "DESIGN.md" as const,
           replacedExistingDesign,
-          files: run.result.files,
-          validation: run.result.validation,
-          tscError: run.result.tscError,
-          warnings: run.result.warnings,
+          files: result.files,
           brief: session.designDoc ?? "",
-          study: session.conceptUrl,
+          suppliedImages,
         };
       } catch (error) {
-        failures++;
+        signal.throwIfAborted();
         return toolFailure(
           "DESIGN_SITE_FAILED",
           error,
-          "Retry designSite once. If it still fails, report the failure instead of building without a direction.",
+          "Retry designSite once. If it still fails, report the failure before building.",
         );
       }
     },
-    toModelOutput: async ({ output }) => {
-      if ("error" in output) return { type: "text" as const, value: JSON.stringify(output) };
-      const { brief, study, ...summary } = output;
-      const text = `${JSON.stringify(summary)}\n\n${brief}\n\nThis is DESIGN.md in full. Nothing has to be read or listed before building: write the theme and the page from it.`;
-      const image = study ? await resolveGeneratedImageForModel(context.projectId, study).catch(() => null) : null;
-      if (!image) return { type: "text" as const, value: text };
-      return { type: "content" as const, value: [
-        { type: "text" as const, text: `${text}\n\nThe image is a study of the first screen, rendered from this direction. Build the direction; the study shows one way it can look, and where the two differ the direction decides. Adapt it to each screen size. Crop clean artwork from it with generateAsset; for a subject hidden by lettering or another object, request the unobstructed image. It accompanies new image requests in this run as visual context. Its project image URL is ${study}. Never place the whole study in the page.` },
-        { type: "file" as const, data: { type: "data" as const, data: image.data }, mediaType: image.mediaType, filename: modelAssetFilename(image.assetId, image.filename) },
-      ] };
+    toModelOutput: ({ output }) => {
+      if ("error" in output)
+        return { type: "text" as const, value: JSON.stringify(output) };
+
+      const { brief, ...summary } = output;
+
+      const installed = output.suppliedImages.flatMap(({ name, localPath }) =>
+        localPath ? [`${name} at ${localPath}`] : [],
+      );
+
+      const artwork = installed.length
+        ? `\n\nThe client's own artwork is installed in the project: ${installed.join("; ")}. Show these files themselves wherever the page shows them. Never redraw a mark as an SVG path or retype a wordmark in a font; to enlarge one part of a mark, crop it from its reference_url with generateAsset.`
+        : "";
+
+      return {
+        type: "text" as const,
+        value: `${JSON.stringify(summary)}\n\n${brief}${artwork}\n\nThis is DESIGN.md in full. Nothing has to be read or listed before building: write the theme and the page from it.`,
+      };
     },
   });
 };

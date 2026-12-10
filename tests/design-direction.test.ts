@@ -14,8 +14,8 @@ import {
   storedDirection,
   storedDirectionSchema,
   type FontCatalog,
-} from "../ai/design/brief.ts";
-import { directionInput } from "./fixtures/brief.ts";
+} from "../ai/design/direction.ts";
+import { directionInput } from "./fixtures/direction.ts";
 
 const catalog = JSON.parse(
   readFileSync(

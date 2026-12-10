@@ -598,8 +598,6 @@ function ProjectChatSession({
           <div className="mb-2 flex items-center justify-between gap-3 rounded-lg bg-muted/60 px-3 py-1.5 text-xs">
             <span>
               {run.error}
-              {run.resultRevisionId &&
-                " Changes were saved as a partial version."}
             </span>
             <Button
               type="button"

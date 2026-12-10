@@ -1,6 +1,6 @@
 import type { ResponseStreamEvent } from "openai/resources/responses/responses";
 
-import { modelClient, requestSettings, type ModelPurpose } from "./ember.ts";
+import { modelClient, requestSettings, type ModelPurpose } from "./config.ts";
 import type {
   AssistantPart,
   ModelMessage,

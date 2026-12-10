@@ -14,61 +14,45 @@ export const globSchema = z
   .max(300)
   .describe("Project-relative glob such as 'app/**/*.tsx'.");
 
+const TOOL_ERROR_MESSAGE_LIMIT = 2_000;
+
 export const toolErrorSchema = z.strictObject({
   code: z.string().min(1).max(80),
-  message: z.string().min(1).max(2_000),
+  message: z.string().min(1).max(TOOL_ERROR_MESSAGE_LIMIT),
   recovery: z.string().min(1).max(500).optional(),
 });
-
-const typeScriptValidationStatusSchema = z.enum([
-  "skipped",
-  "passed",
-  "failed",
-  "timed-out",
-  "unavailable",
-]);
-
-export const typeScriptValidationSchema = z.strictObject({
-  status: typeScriptValidationStatusSchema,
-  exitCode: z.number().int().nullable(),
-  durationMs: z.number().int().nonnegative(),
-  timedOut: z.boolean(),
-  outputTruncated: z.boolean(),
-});
-
-export const tscErrorSchema = z.string().max(6_000).nullable();
 
 const toolFailureSchema = z.strictObject({
   status: z.literal("error"),
   error: toolErrorSchema,
 });
 
-export function toolError(code: string, error: unknown, recovery?: string) {
-  let rawMessage: string;
-  if (error instanceof Error) {
-    rawMessage = error.message;
-  } else if (
+function errorMessage(error: unknown) {
+  if (typeof error === "string") return error;
+  if (
     error &&
     typeof error === "object" &&
     "message" in error &&
     typeof error.message === "string"
-  ) {
-    rawMessage = error.message;
-  } else if (typeof error === "string") {
-    rawMessage = error;
-  } else {
-    try {
-      rawMessage = JSON.stringify(error) ?? String(error);
-    } catch {
-      rawMessage = String(error);
-    }
+  )
+    return error.message;
+  try {
+    return JSON.stringify(error) ?? String(error);
+  } catch {
+    return String(error);
   }
+}
+
+export function toolError(code: string, error: unknown, recovery?: string) {
   const message =
-    rawMessage.trim() || "The tool failed without an error message.";
+    errorMessage(error).trim() || "The tool failed without an error message.";
 
   return {
     code,
-    message: message,
+    message:
+      message.length > TOOL_ERROR_MESSAGE_LIMIT
+        ? `${message.slice(0, TOOL_ERROR_MESSAGE_LIMIT - 1)}…`
+        : message,
     ...(recovery ? { recovery } : {}),
   };
 }

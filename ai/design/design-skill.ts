@@ -1,99 +1,177 @@
 import { z } from "zod";
 
-import { fontLoading, fontThemeLines, type DesignDirection, type DirectionFont, type ResolvedFonts } from "./direction.ts";
-import { DEFAULT_CONTROL_HEIGHT_PX } from "./ui-sdk-theme.ts";
-
-const inspirationNoteSchema = z.strictObject({
-  number: z.number().int().positive(),
-  imageId: z.string().min(1).max(200),
-  assetUrl: z.string().min(1).max(1_000),
-  batch: z.number().int().positive(),
-});
+import type { DesignDirection, DirectionFont } from "./direction.ts";
+import { typeClasses } from "./theme.ts";
 
 /** Stable design evidence stored in `.bloom/design.json`; regenerated into DESIGN.md. */
 export const designNotesSchema = z.object({
-  conceptUrl: z.string().startsWith("/api/assets/").optional(),
-  inspiration: z.array(inspirationNoteSchema).max(24).default([]),
+  requestedReference: z
+    .object({
+      url: z.url({ protocol: /^https?$/ }),
+      screenshotUrl: z.string().startsWith("/api/assets/"),
+    })
+    .optional(),
+  liveReferences: z
+    .array(
+      z.object({
+        url: z.url({ protocol: /^https?$/ }),
+        galleryUrl: z.url({ protocol: /^https?$/ }),
+        title: z.string().max(180),
+      }),
+    )
+    .max(3)
+    .optional(),
 });
 
 export type DesignNotes = z.infer<typeof designNotesSchema>;
 
-function colorRows(direction: DesignDirection) {
-  const { canvas, ink, palette } = direction.color;
-  return [
-    `| \`canvas\` | ${canvas.toUpperCase()} | ${ink.toUpperCase()} | The page background. |`,
-    `| \`ink\` | ${ink.toUpperCase()} | ${canvas.toUpperCase()} | Default text on the canvas. |`,
-    ...palette.map((color) => `| \`${color.name}\` | ${color.value.toUpperCase()} | ${color.on.toUpperCase()} | ${color.use.replace(/\|/g, "/")} |`),
-  ].join("\n");
-}
-
 function fontLine(label: string, font: DirectionFont) {
-  const weights = font.weights && font.weights.length > 0 ? `, weights ${font.weights.join("/")}` : "";
+  const weights =
+    font.weights && font.weights.length > 0
+      ? `, weights ${font.weights.join("/")}`
+      : "";
   return `- ${label}: ${font.family}${weights}${font.italic ? ", with italics" : ""}.`;
 }
 
-function inspirationSection(notes: DesignNotes, direction: DesignDirection) {
-  if (notes.inspiration.length === 0) return "No saved reference images.";
-  const borrow = new Map(direction.references.map((reference) => [reference.frame, reference.borrow]));
-  return [
-    "References from other products. Take the stated principle only: never reuse a frame's words, names, logos, numbers or arrangement.",
-    ...notes.inspiration.map((frame) =>
-      `- Frame ${frame.number}: image \`${frame.imageId}\` — ${frame.assetUrl}${borrow.has(frame.number) ? ` — ${borrow.get(frame.number)}` : ""}`
+function systemSection(direction: DesignDirection) {
+  const { space, nav, button, surface } = direction.system;
+  const roles = direction.color.roles;
+  const { canvas, palette } = direction.color;
+  const hex = (value: string) => value.toUpperCase();
+  const faceFamily = (face: string, fonts: DesignDirection["typography"]) =>
+    face === "display" ? fonts.display.family : fonts.body.family;
+  const typeRows = typeClasses(direction).map(
+    (style) =>
+      `| \`${style.name}\` | ${style.use} | ${style.desktopPx}px | ${style.mobilePx}px | ${faceFamily(style.face, direction.typography)} | ${style.weight} |`,
+  );
+  const colorRows = [
+    `| \`bg-canvas\` | ${hex(canvas)} | \`text-ink\` | The page background. |`,
+    `| \`bg-surface\` | ${hex(roles.surface)} | \`text-surface-ink\` | Grouped content: cards, panels, dialogs. |`,
+    `| \`bg-muted\` | ${hex(roles.muted)} | \`text-ink\` | Hover, selected and disabled fills; soft bands. |`,
+    `| \`bg-primary\` | ${hex(roles.primary)} | \`text-primary-ink\` | The primary action. |`,
+    ...palette.map(
+      (entry) =>
+        `| \`bg-${entry.name}\` | ${hex(entry.value)} | \`text-on-${entry.name}\` | ${entry.use.replace(/\|/g, "/")} |`,
     ),
-  ].join("\n");
+  ];
+  const borders = [
+    ...new Set(
+      [1, button.borderPx, surface.borderPx].filter((value) => value > 0),
+    ),
+  ].join(" and ");
+  const held = {
+    space: "space alone",
+    fill: "a filled shape",
+    border: `a ${surface.borderPx}px border`,
+    shadow: "a soft shadow",
+  }[surface.separation];
+  return `## System
+
+Bloom wrote this design's theme to \`app/theme.css\`. Build every page from the classes below and nothing else: no colour codes, no font sizes, weights or line heights, and no corner radii written by hand.
+
+**Type.** One class sets the face, size, line height, weight, tracking and case together.
+
+| Class | Use | Desktop | Mobile | Face | Weight |
+| --- | --- | --- | --- | --- | --- |
+${typeRows.join("\n")}
+
+**Colour.** Each surface has the text colour that goes on it.
+
+| Surface | Colour | Text on it | Where it is used |
+| --- | --- | --- | --- |
+${colorRows.join("\n")}
+
+Also \`text-muted-ink\` (${hex(roles.mutedInk)}) for secondary text, \`border-border\` (${hex(roles.border)}) for hairlines and control outlines, \`outline-ring\` (${hex(roles.ring)}) for focus and \`text-destructive\` (${hex(roles.destructive)}) for errors. A colour may take an opacity modifier (\`bg-ink/10\`).
+
+**Layout.** \`max-w-page\` (${space.containerPx}px) with \`px-gutter\` (${space.gutterPx}px) holds the content. Sections are \`py-section\` apart (${space.sectionPx.mobile}px on a phone, ${space.sectionPx.desktop}px on desktop). Groups sit \`gap-group\` (${space.groupGapPx}px) apart and the items inside a group \`gap-item\` (${space.itemGapPx}px). The header is \`h-header\` (${nav.heightPx}px) and the logo in it \`h-logo\` (${nav.logoHeightPx}px).
+
+**Shape.** \`rounded-control\` (${button.radiusPx}px) on buttons and fields, \`rounded-surface\` (${surface.radiusPx}px) on grouped content and pictures. Borders are ${borders}px.
+
+**Controls.** ui-sdk's buttons, fields, selects and dialogs already take this design's height (${button.heightPx}px), text size, weight, corners and colours from the theme. Use them as they are: \`data-variant="solid"\` for the primary action, the plain variant for the others.
+
+**Grouped content.** Set apart by ${held}. ${surface.use}
+
+`;
 }
 
-/**
- * The design contract stored as DESIGN.md: the direction written for this
- * project, as decisions. Bloom writes no stylesheet, tokens or layout from it;
- * the builder turns these decisions into the project's own theme.
- */
-export function generateDesignDoc(direction: DesignDirection, fonts: ResolvedFonts, notes: DesignNotes = designNotesSchema.parse({})) {
+function referencesSection({
+  requestedReference,
+  liveReferences = [],
+}: DesignNotes) {
+  if (!requestedReference && liveReferences.length === 0) return "";
+
+  const links = liveReferences.map(
+    ({ url, galleryUrl }) =>
+      `- Featured site <${url}> · Gallery entry <${galleryUrl}>`,
+  );
+  if (requestedReference) {
+    links.unshift(
+      `- Client's reference <${requestedReference.url}> · Screenshot <${requestedReference.screenshotUrl}>`,
+    );
+  }
+  return `\n## Inspiration\n\nUse the references for the design principles they demonstrate.\n\n${links.join("\n")}\n`;
+}
+
+/** The theme contract shared by the builder and the workspace. */
+export function generateDesignDoc(
+  direction: DesignDirection,
+  notes: DesignNotes = {},
+) {
   const { display, body, utility } = direction.typography;
-  const radius = direction.shape.radiusPx;
-  const controlHeight = direction.shape.controlHeightPx ?? DEFAULT_CONTROL_HEIGHT_PX;
+  const sections = direction.sections
+    .map(
+      (section, index) =>
+        `${index + 1}. **${section.name}**: ${section.form} on ${section.ground}. ${section.holds} ${section.job}`,
+    )
+    .join("\n");
+  const voice = direction.openingLine
+    ? `**Opening line.** ${direction.openingLine}`
+    : "Lead directly with the visual or task, without an added headline.";
+  const components = direction.components.length
+    ? `## Components\n\n${direction.components.map(({ name, section, use }) => `- **${name}** in ${section}. ${use}`).join("\n")}\n\n`
+    : "";
+  const fontInstructions =
+    'The fonts are loaded in `app/fonts.ts`. In `app/layout.tsx`, `import { fontVariables } from "./fonts"` and put it on `<html>`: ``className={`${fontVariables} antialiased`}``.';
 
   return `# Design direction
 
-The design contract for this project, written for it by the design director. Build what it describes, not a familiar page in its colors. Bloom writes this file and \`.bloom/design.json\`; a different look needs a redesign, not a hand edit. Everything else, including \`app/globals.css\` and \`app/layout.tsx\`, is yours to write from it.
+Build the pages, components and layout from this direction and its System section. Bloom writes this file, \`.bloom/design.json\`, and the theme in \`app/theme.css\` and \`app/fonts.ts\`.
+
+## The identity
+
+${direction.identity}
 
 ## The idea
 
 ${direction.concept}
 
-**Signature.** ${direction.signature}
-
 ## Composition
+
+**First viewport (1440×900 above the fold).** ${direction.openingViewport}
+
+**Homepage sections after the first screen.** Each is built in its form, on its ground, in this order.
+
+${sections}
 
 ${direction.composition}
 
 **Narrow screens.** ${direction.mobile}
 
-## Imagery
+${components}## Imagery
 
-${direction.imagery}
+${direction.imagery}${direction.artworkTreatment ? `\n\n**Artwork treatment.** ${direction.artworkTreatment}` : ""}
 
-## Motion
+${direction.motion ? `## Motion\n\n${direction.motion.plan}\n\n` : ""}## Voice
 
-${direction.motion}
-
-## Voice
+${voice}
 
 ${direction.voice}
 
-## What this design refuses
-
-${direction.avoid.map((item) => `- ${item}`).join("\n")}
-
-## Color
+${direction.avoid.length > 0 ? `## What this design refuses\n\n${direction.avoid.map((item) => `- ${item}`).join("\n")}\n\n` : ""}## Color
 
 ${direction.color.strategy}
 
-The page is designed for ${direction.color.mode} mode. These are all of its colors; each text color has been checked against its surface.
-
-| Name | Color | Text on it | Where it is used |
-| --- | --- | --- | --- |
-${colorRows(direction)}
+The page is designed for ${direction.color.mode} mode.
 
 ## Type
 
@@ -103,24 +181,10 @@ ${utility ? fontLine("Utility", utility) : "- Utility: none."}
 
 ${direction.typography.treatment}
 
-The families, weights and subsets below are checked against Google Fonts. Load them this way in \`app/layout.tsx\`:
+${fontInstructions}
 
-\`\`\`tsx
-${fontLoading(fonts).trim()}
-\`\`\`
-
-In \`@theme inline\` these lines make them \`font-display\`, \`font-body\`${utility ? " and \`font-utility\`" : ""}: ${fontThemeLines(fonts).map((line) => `\`${line}\``).join(" ")}
-
-## Shape and controls
-
-- Corners: ${radius === undefined ? "no single radius; follow the treatment below" : `${Math.round(radius)}px on a standard control and card`}.
-- Controls: a standard button, field and select is ${controlHeight}px tall.
+${systemSection(direction)}## Shape and controls
 
 ${direction.shape.treatment}
-
-${notes.conceptUrl ? `## Visual study\n\n${notes.conceptUrl}\n\nA rendering of the first screen. Where it differs from the direction above, the direction decides. Use its asset URL for matching artwork.\n` : ""}
-## Inspiration
-
-${inspirationSection(notes, direction)}
-`;
+${referencesSection(notes)}`;
 }

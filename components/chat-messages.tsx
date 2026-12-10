@@ -117,7 +117,6 @@ function getFileActionLabel(state: "loading" | "complete" | "error") {
 
 function isToolActivityPart(part: ChatMessagePart): part is ToolActivityPart {
   return (
-    part.type === "tool-exploreProject" ||
     part.type === "tool-finishBuild" ||
     part.type === "tool-generateAsset" ||
     part.type === "tool-listFiles" ||
@@ -838,9 +837,6 @@ const AssistantMessagePart = memo(function AssistantMessagePart({
               <span className="text-xs text-destructive">{outputError}</span>
             )}
             {review && <span className="text-xs text-muted-foreground">{review}</span>}
-            {verification?.status === "passed" && verification.warnings?.map(warning => (
-              <span key={warning} className="text-xs text-muted-foreground">{warning}</span>
-            ))}
           </span>
         </MarkerContent>
       </Marker>

@@ -2,6 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { BuildSession } from "../ai/build-session.ts";
+
+test("final review pairs captures of the same route and drops repaired preview problems", () => {
+  const session = new BuildSession();
+  const problems = {
+    brokenImages: ["/missing.webp"],
+    horizontalOverflowPx: 16,
+  };
+  session.recordPreview("desktop", [], "/works", problems);
+  session.recordPreview("mobile", [], "/");
+  assert.equal(session.previewIsCurrent("desktop", "/"), false);
+  assert.equal(session.previewIsCurrent("mobile", "/"), true);
+  assert.deepEqual(session.previewProblems.desktop, problems);
+  session.recordEdit();
+  assert.equal(session.previewIsCurrent("desktop", "/works"), false);
+  session.recordPreview("desktop", [], "/works");
+  assert.deepEqual(session.previewProblems.desktop, {});
+});
+
 test("each source edit invalidates both previews until they are captured again", () => {
   const session = new BuildSession();
   assert.equal(session.hasEdits, false);
@@ -62,6 +80,14 @@ test("a successful build verification applies only to the checked workspace vers
   assert.equal(session.verificationIsCurrent, false);
   session.recordVerification();
   assert.equal(session.verificationIsCurrent, true);
+  session.recordVerificationFailure("The reviewer requested revisions.");
+  assert.equal(session.verificationIsCurrent, false);
+  assert.equal(
+    session.lastVerificationFailure,
+    "The reviewer requested revisions.",
+  );
+  session.recordVerification();
+  assert.equal(session.lastVerificationFailure, null);
   session.recordEdit();
   assert.equal(session.verificationIsCurrent, false);
 });
@@ -69,12 +95,20 @@ test("a successful build verification applies only to the checked workspace vers
 test("the session remembers the captured route and the proven interaction for the final check", () => {
   const session = new BuildSession();
   session.recordEdit();
-  session.recordPreview("desktop", [{ url: "/api/assets/full", label: "Full page" }], "/pricing");
-  const interaction = { url: "/pricing", viewport: "desktop" as const, actions: [{ selector: "#plan", fill: null }], expectVisible: "#summary" };
+  session.recordPreview(
+    "desktop",
+    [{ url: "/api/assets/full", label: "Full page" }],
+    "/pricing",
+  );
+  const interaction = {
+    url: "/pricing",
+    viewport: "desktop" as const,
+    actions: [{ selector: "#plan", fill: null }],
+    expectVisible: "#summary",
+  };
   session.recordInteraction(interaction);
   assert.equal(session.previewUrl, "/pricing");
   assert.deepEqual(session.previewImages.get("desktop"), ["/api/assets/full"]);
-  assert.deepEqual(session.previewShots("desktop"), [{ url: "/api/assets/full", label: "Full page" }]);
   assert.equal(session.interactionIsCurrent, true);
 
   // A later edit makes both stale but keeps what to redo.

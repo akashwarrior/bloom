@@ -1,13 +1,13 @@
-import { tool } from "ai";
 import { z } from "zod";
 
 import type { ToolParams } from "@/ai/tools";
-import { readProjectFiles as readRuntimeProjectFiles } from "@/lib/runtime/runtime-service.server";
+import { readProjectFiles } from "@/lib/runtime/runtime-service.server";
 import {
   projectPathSchema,
   toolFailure,
   toolOutputSchema,
 } from "@/ai/tools/schemas";
+import { tool } from "./tool";
 
 const fileReadSchema = z.strictObject({
   path: projectPathSchema,
@@ -16,13 +16,15 @@ const fileReadSchema = z.strictObject({
     .int()
     .positive()
     .optional()
-    .describe("First 1-based line to return; omit to start at line 1."),
+    .describe("First line to read. Defaults to line 1."),
   endLine: z
     .number()
     .int()
     .positive()
     .optional()
-    .describe("Inclusive 1-based final line; omit to read to the response limit."),
+    .describe(
+      "Inclusive final line. Defaults to the end of the file, within the response limit.",
+    ),
 });
 
 const outputSchema = z.strictObject({
@@ -47,10 +49,13 @@ const outputSchema = z.strictObject({
   ),
 });
 
-export const readProjectFiles = ({ projectId, signal }: Pick<ToolParams, "projectId" | "signal">) =>
+export const readFiles = ({
+  projectId,
+  signal,
+}: Pick<ToolParams, "projectId" | "signal">) =>
   tool({
     description:
-      "Read current project text files from the runtime. Each returned line is prefixed with its 1-based line number and a tab (\"12\\t...\"). Use those numbers to locate text; copy the exact text without prefixes into `oldString` in applyChanges. Supports bounded line ranges. Read related small files together, use ranges for large files, and continue from nextStartLine whenever truncated.",
+      "Read project text files by line range. Each line starts with its 1-based number and a tab. Use the source text after the tab for oldString in applyChanges. Batch related files and use nextStartLine to continue a truncated read.",
     inputSchema: z.strictObject({
       files: z
         .array(fileReadSchema)
@@ -61,21 +66,9 @@ export const readProjectFiles = ({ projectId, signal }: Pick<ToolParams, "projec
     outputSchema: toolOutputSchema(outputSchema),
     execute: async ({ files }) => {
       try {
-        const result = await readRuntimeProjectFiles(projectId, files, signal);
-        return {
-          files: result.files.map((file) =>
-            file.status === "ok" && file.content.length > 0
-              ? {
-                ...file,
-                content: file.content
-                  .split("\n")
-                  .map((line, index) => `${file.startLine + index}\t${line}`)
-                  .join("\n"),
-              }
-              : file,
-          ),
-        };
+        return await readProjectFiles(projectId, files, signal);
       } catch (error) {
+        signal.throwIfAborted();
         return toolFailure(
           "FILE_READ_FAILED",
           error,
