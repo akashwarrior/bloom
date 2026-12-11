@@ -5,59 +5,50 @@ export type Plan = "FREE" | PaidPlan;
 type PlanDetails = {
   name: string;
   priceCents: number;
-  priceSuffix: string;
   monthlyCredits: number;
-  features: string[];
+  benefits: string[];
 };
 
 export const PLANS: Record<Plan, PlanDetails> = {
   FREE: {
     name: "Free",
     priceCents: 0,
-    priceSuffix: "",
     monthlyCredits: 5,
-    features: [],
+    benefits: ["Build in chat", "Live preview", "Version history"],
   },
   STARTER: {
     name: "Starter",
     priceCents: 900,
-    priceSuffix: "/ mo",
     monthlyCredits: 75,
-    features: [
-      "75 credits / month",
-      "Website Design generations",
-      "Graphic Design generations",
-      "Marketing generations & more",
-      "Chat-based refinements",
+    benefits: [
+      "Chat-based edits",
+      "Website and graphic design",
+      "Commercial use",
     ],
   },
   PRO: {
     name: "Pro",
     priceCents: 2500,
-    priceSuffix: "/mo",
     monthlyCredits: 200,
-    features: [
-      "Everything in Starter, and",
-      "200 credits / month",
-      "Advanced Reasoning",
-      "Priority rendering queue",
-      "Early access features",
+    benefits: [
+      "Everything in Starter",
+      "Advanced reasoning",
+      "Priority generation",
     ],
   },
   MAX: {
     name: "Max",
     priceCents: 3000,
-    priceSuffix: "/ first mo",
     monthlyCredits: 400,
-    features: [
-      "Everything in Pro, and",
-      "400 credits / month",
-      "Long-context memory",
-      "Experimental features",
+    benefits: [
+      "Everything in Pro",
+      "Longer project memory",
       "Priority support",
     ],
   },
 };
+
+export const PLAN_IDS = ["FREE", ...PAID_PLANS] as const;
 
 export const PLAN_COMPARISON: [string, string, string, string][] = [
   ["Credits / month", "75", "200", "400"],
@@ -88,6 +79,7 @@ export type BillingSummary = {
 };
 
 export const OUT_OF_CREDITS = "OUT_OF_CREDITS";
+export const BILLING_QUERY_KEY = ["billing"] as const;
 
 export function formatPrice(cents: number) {
   return `$${(cents / 100).toFixed(cents % 100 ? 2 : 0)}`;

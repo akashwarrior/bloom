@@ -177,14 +177,14 @@ function PlanRow({ plan, billing, last }: { plan: PaidPlan; billing?: BillingSum
         <div className="flex items-baseline gap-2 flex-wrap">
           <h3 className="text-sm font-semibold">{details.name}</h3>
           <span className="text-xs text-muted-foreground">
-            {formatPrice(details.priceCents)} {details.priceSuffix}
+            {formatPrice(details.priceCents)} {details.priceCents ? "/mo" : ""}
           </span>
           <Badge variant="secondary" className="text-[11px] h-5 bg-green-50 text-green-700 hover:bg-green-50 border-green-200">
             {current ? "Current plan" : "3 days free trial"}
           </Badge>
         </div>
         <ul className="space-y-1">
-          {details.features.map((feature) => (
+          {details.benefits.map((feature) => (
             <li key={feature} className="text-[13px] text-muted-foreground leading-snug flex items-center gap-1.5">
               <CheckIcon className="size-3 text-green-600 shrink-0" />
               {feature}
