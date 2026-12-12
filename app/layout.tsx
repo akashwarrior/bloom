@@ -1,16 +1,9 @@
 import type { Metadata } from "next";
-import {
-  Bricolage_Grotesque,
-  Geist,
-  Geist_Mono,
-  Instrument_Serif,
-} from "next/font/google";
+import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { PreferencesProvider } from "@/components/providers/preferences-provider";
 import { QueryProvider } from "@/components/providers/query-provider";
-import { ThemeProvider } from "@/components/theme-provider";
 
 const geist = Geist({
   variable: "--font-geist",
@@ -22,25 +15,13 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
-const instrumentSerif = Instrument_Serif({
-  variable: "--font-instrument-serif",
-  subsets: ["latin"],
-  weight: "400",
-  style: ["normal", "italic"],
-});
-
-const bricolage = Bricolage_Grotesque({
-  variable: "--font-bricolage",
-  subsets: ["latin"],
-  axes: ["opsz", "wdth"],
-  display: "swap",
-  preload: false,
-});
-
 export const metadata: Metadata = {
-  title: "Bloom — build apps by chatting with AI",
+  metadataBase: new URL(process.env.BETTER_AUTH_URL || "http://localhost:3000"),
+  title: "Bloom — Build websites and apps with AI",
   description:
-    "Turn your ideas into web apps with Bloom. Build through chat, preview your project, edit visually, and iterate in one workspace.",
+    "Describe your idea, try a live preview and refine the result in chat.",
+  openGraph: { type: "website", siteName: "Bloom" },
+  twitter: { card: "summary_large_image" },
 };
 
 export default function RootLayout({
@@ -52,28 +33,12 @@ export default function RootLayout({
     <html
       lang="en"
       suppressHydrationWarning
-      className={`${geist.variable} ${geistMono.variable} ${bricolage.variable} ${instrumentSerif.variable} h-full antialiased`}
+      className={`${geist.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col">
         <QueryProvider>
-          <ThemeProvider
-            attribute="class"
-            defaultTheme="light"
-            forcedTheme="light"
-            enableSystem={false}
-            disableTransitionOnChange
-          >
-            <PreferencesProvider>
-              <TooltipProvider>{children}</TooltipProvider>
-            </PreferencesProvider>
-
-            <Toaster
-              position="bottom-center"
-              toastOptions={{
-                className: "pl-6! rounded-full!",
-              }}
-            />
-          </ThemeProvider>
+          <TooltipProvider>{children}</TooltipProvider>
+          <Toaster position="bottom-center" />
         </QueryProvider>
       </body>
     </html>
