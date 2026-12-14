@@ -59,7 +59,7 @@ import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useRenameProject } from "@/hooks/use-projects";
 import { refreshProject } from "@/lib/projects/query";
-import { billingQueryKey } from "@/hooks/use-billing";
+import { BILLING_QUERY_KEY } from "@/lib/billing";
 import { useCompletionAlert } from "@/hooks/use-completion-alert";
 import { OUT_OF_CREDITS } from "@/lib/billing";
 import { ensureResponseOk } from "@/lib/http";
@@ -290,7 +290,7 @@ function ProjectChatSession({
     onFinish({ isAbort, isDisconnect, isError }) {
       if (!isAbort && !isDisconnect && !isError) {
         alertCompletion("Bloom finished", "Your project is ready to preview.");
-        void client.invalidateQueries({ queryKey: billingQueryKey });
+        void client.invalidateQueries({ queryKey: BILLING_QUERY_KEY });
       }
       setSettling(true);
       reconciliation.current = reconcile()
