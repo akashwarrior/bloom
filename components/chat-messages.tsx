@@ -1,31 +1,39 @@
-import { STATUS, type DataPart } from "@/ai/message/data-part";
 import type { UserInputResponse } from "@/ai/tools/request-user-input";
 import type { FileUIPart } from "ai";
-import type { ProjectChatMessage as ChatMessage } from "@/lib/project-chat/protocol";
+import type {
+  FailedChatRun,
+  ProjectChatMessage as ChatMessage,
+} from "@/lib/project-chat/protocol";
 import Image from "next/image";
-import { Fragment, memo, useCallback, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type SubmitEvent,
+} from "react";
 import {
   AlertOctagonIcon,
-  CircleIcon,
+  CircleCheckIcon,
   CopyIcon,
-  DraftingCompassIcon,
   FileIcon,
-  FilePenIcon,
-  FileTextIcon,
-  FolderSearchIcon,
+  LoaderCircleIcon,
   MousePointerClickIcon,
   PencilIcon,
   RefreshCcwIcon,
-  SearchIcon,
   TrashIcon,
 } from "lucide-react";
 import { ChatRunActivity } from "./chat-run-activity";
-import { getActivityDetails, isActivityDetail } from "@/lib/project-chat/activity";
-import type { FailedChatRun } from "@/lib/project-chat/protocol";
-import { Markdown } from "./markdown";
+import { MessageImages } from "./message-images";
+import {
+  getActivityDetails,
+  activityDetails,
+} from "@/lib/project-chat/activity";
+import { Streamdown, type StreamdownProps } from "streamdown";
 import { toast } from "sonner";
 
-import { BloomLogo } from "@/components/bloom-logo";
+import { BloomLogo } from "@/components/brand";
 import {
   Attachment,
   AttachmentContent,
@@ -45,46 +53,64 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
-import { Loader } from "@/components/ui/loader";
-import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
 import {
-  Message,
-  MessageContent,
-  MessageFooter,
-} from "@/components/ui/message";
-import { Textarea } from "@/components/ui/textarea";
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+} from "@/components/ui/empty";
+import {
+  MessageScroller,
+  MessageScrollerButton,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerProvider,
+  MessageScrollerViewport,
+} from "@/components/ui/message-scroller";
+import {
+  Questionnaire,
+  QuestionnaireActions,
+  QuestionnaireChoice,
+  QuestionnaireChoiceDescription,
+  QuestionnaireChoices,
+  QuestionnaireError,
+  QuestionnaireInput,
+  QuestionnaireItem,
+  QuestionnaireNext,
+  QuestionnairePrevious,
+  QuestionnaireProgress,
+  QuestionnaireSubmit,
+  QuestionnaireTitle,
+} from "@/components/ui/questionnaire";
 import { cn } from "@/lib/utils";
-import { getMessageFiles, getMessageText, isImageMediaType } from "@/lib/project-chat/message";
-import { selectionKey, selectionLabel } from "@/lib/design-mode/selection";
-import { NumberFlow } from "./ui/number-flow";
 import {
-  Trace,
-  TraceIcon,
-  TraceLine,
-  TraceTitle,
-} from "@/components/ui/trace"
+  getMessageFiles,
+  getMessageText,
+  isImageMediaType,
+} from "@/lib/project-chat/message";
+import { selectionKey, selectionLabel } from "@/lib/design-mode/selection";
 
+function Markdown(props: StreamdownProps) {
+  return (
+    <Streamdown
+      controls={{
+        table: false,
+        code: false,
+        mermaid: false,
+      }}
+      {...props}
+    />
+  );
+}
 
 type ChatMessagePart = ChatMessage["parts"][number];
 type FilePart = Extract<ChatMessagePart, FileUIPart>;
-type ToolActivityPart = Extract<
-  ChatMessagePart,
-  {
-    type:
-    | "tool-exploreProject"
-    | "tool-finishBuild"
-    | "tool-generateAsset"
-    | "tool-webScrape"
-    | "tool-webSearch"
-    | "tool-listFiles"
-    | "tool-searchCode"
-    | "tool-readFiles"
-    | "tool-uiDocs"
-    | "tool-designSite";
-  }
->;
 type UserInputPart = Extract<
   ChatMessagePart,
   { type: "tool-requestUserInput" }
@@ -105,182 +131,41 @@ type ChatMessagesProps = {
   ) => void | PromiseLike<void>;
 };
 
-function getFileActionLabel(state: "loading" | "complete" | "error") {
-  const labels = {
-    loading: "Applying",
-    complete: "Saved",
-    error: "Failed to apply",
-  } as const;
+/** A user message, cut to six lines with a toggle when it runs longer. */
+function UserText({ text }: { text: string }) {
+  const body = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
 
-  return labels[state];
-}
+  useEffect(() => {
+    const node = body.current;
+    if (!node || expanded) return;
+    // The message list skips rendering messages out of view; measure only rendered text.
+    const observer = new ResizeObserver(() => {
+      if (node.checkVisibility({ contentVisibilityAuto: true }))
+        setOverflows(node.scrollHeight > node.clientHeight + 1);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [expanded, text]);
 
-function isToolActivityPart(part: ChatMessagePart): part is ToolActivityPart {
   return (
-    part.type === "tool-finishBuild" ||
-    part.type === "tool-generateAsset" ||
-    part.type === "tool-listFiles" ||
-    part.type === "tool-searchCode" ||
-    part.type === "tool-readFiles" ||
-    part.type === "tool-uiDocs" ||
-    part.type === "tool-webSearch" ||
-    part.type === "tool-webScrape" ||
-    part.type === "tool-designSite"
+    <>
+      <div ref={body} className={cn(!expanded && "line-clamp-6")}>
+        {text}
+      </div>
+      {(overflows || expanded) && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+          className="mt-1.5 self-start text-xs font-medium text-primary underline-offset-4 hover:underline"
+        >
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      )}
+    </>
   );
-}
-
-function getToolActivityIcon(part: ToolActivityPart) {
-  if (part.type === "tool-readFiles" || part.type === "tool-uiDocs") return <FileTextIcon />;
-  if (part.type === "tool-listFiles") return <FolderSearchIcon />;
-  if (part.type === "tool-searchCode") return <SearchIcon />;
-  if (part.type === "tool-designSite") return <DraftingCompassIcon />;
-  return null;
-}
-
-function getToolFailureMessage(part: ToolActivityPart) {
-  if (part.state !== "output-available") return null;
-
-  if (part.type === "tool-finishBuild" && "status" in part.output && part.output.status === "failed") {
-    return part.output.blocking[0] ?? "Build verification did not pass.";
-  }
-
-  const output: unknown = part.output;
-  if (
-    typeof output !== "object" ||
-    output === null ||
-    !("error" in output) ||
-    typeof output.error !== "object" ||
-    output.error === null ||
-    !("message" in output.error) ||
-    typeof output.error.message !== "string"
-  ) {
-    return null;
-  }
-
-  return output.error.message;
-}
-
-function getToolActivityLabel(
-  part: ToolActivityPart,
-  state: "loading" | "complete" | "error",
-) {
-  if (part.type === "tool-generateAsset") {
-    const assets = Array.isArray(part.input?.assets) ? part.input.assets : [];
-    const total = assets.length;
-    const single = total === 1 && typeof assets[0]?.name === "string"
-      ? assets[0].name
-      : null;
-    const subject = total > 1 ? `${total} assets` : single ?? "website assets";
-
-    if (state === "loading") return `Generating ${subject}`;
-
-    const output =
-      part.state === "output-available" && !("error" in part.output)
-        ? part.output
-        : null;
-    if (!output) return `Generation of ${subject} failed`;
-
-    const results = output.assets;
-    if (results.length === 0) {
-      return state === "error" ? `Generation of ${subject} failed` : `Generated ${subject}`;
-    }
-
-    const failed = results.filter((asset) => asset.status === "error").length;
-    const succeeded = results.length - failed;
-    const resultSubject =
-      results.length > 1
-        ? `${succeeded} of ${results.length} assets`
-        : results[0]?.name ?? single ?? "website asset";
-
-    return failed > 0 && succeeded === 0
-      ? `Failed to generate ${subject}`
-      : `Generated ${resultSubject}`;
-  }
-
-  if (part.type === "tool-searchCode") {
-    const query = part.input?.query;
-    const subject = typeof query === "string" ? `“${query}”` : "project code";
-    return state === "loading"
-      ? `Searching for ${subject}`
-      : state === "complete"
-        ? `Searched for ${subject}`
-        : `Search for ${subject} failed`;
-  }
-
-  if (part.type === "tool-readFiles") {
-    const count = part.input?.files?.length;
-    const subject = typeof count === "number" ? `${count} ${count === 1 ? "file" : "files"}` : "project files";
-    return state === "loading"
-      ? `Reading ${subject}`
-      : state === "complete"
-        ? `Read ${subject}`
-        : `Reading ${subject} failed`;
-  }
-
-  if (part.type === "tool-uiDocs") {
-    const names = (part.input?.pages ?? []).flatMap((page) => typeof page?.name === "string" ? [page.name] : []);
-    const subject = names.length > 0 ? `component docs for ${names.join(", ")}` : "component docs";
-    return state === "loading"
-      ? `Reading ${subject}`
-      : state === "complete"
-        ? `Read ${subject}`
-        : `Reading ${subject} failed`;
-  }
-
-  if (part.type === "tool-webScrape") {
-    const target = part.input?.url || "the current page";
-    const preview = target.startsWith("/");
-    return state === "loading"
-      ? preview
-        ? `Capturing preview for ${target}`
-        : `Scraping and capturing ${target}`
-      : state === "complete"
-        ? `Scraped ${target}`
-        : `Web scrape of ${target} failed`;
-  }
-
-  if (part.type === "tool-webSearch") {
-    const query = part.input?.query;
-    const subject = typeof query === "string" ? query : "the web";
-    return state === "loading"
-      ? `Searching for ${subject}`
-      : state === "complete"
-        ? `Searched for ${subject}`
-        : "Web search failed";
-  }
-
-  if (part.type === "tool-designSite") {
-    const output: unknown = part.state === "output-available" ? part.output : null;
-    const failed = typeof output === "object" && output !== null && "status" in output && output.status === "error";
-    return state === "loading"
-      ? "Designing the site"
-      : state === "complete"
-        ? failed ? "Site design failed" : "Designed the site"
-        : "Site design failed";
-  }
-
-  if (part.type === "tool-listFiles") {
-    return state === "loading"
-      ? `Searching ${part.input?.patterns}`
-      : (!part.output || "error" in part.output)
-        ? `Search for ${part.input?.patterns} failed`
-        : `Explored ${part.output.files.length} files`
-  }
-
-  const labels = {
-    "tool-finishBuild": {
-      loading: "Verifying the build",
-      complete: "Build verification passed",
-      error: "Build verification failed",
-    },
-    "tool-exploreProject": {
-      loading: "Discovering the project",
-      complete: "Discovered the project",
-      error: "Project discovery failed",
-    },
-  } as const;
-
-  return labels[part.type][state];
 }
 
 type MessageAttachmentProps = {
@@ -302,7 +187,7 @@ const MessageAttachment = memo(function MessageAttachment({
       {...(compact ? { size: "sm" as const } : {})}
       className={cn(
         compact ? "w-64" : "max-w-40",
-        editing && "ring-2 ring-bloom ring-offset-2 ring-offset-background",
+        editing && "ring-2 ring-primary ring-offset-2 ring-offset-background",
       )}
     >
       <AttachmentMedia variant={isImage ? "image" : "icon"}>
@@ -340,51 +225,6 @@ const MessageAttachment = memo(function MessageAttachment({
   );
 });
 
-type GeneratedAssetImage = {
-  name: string;
-  url: string;
-};
-
-const GeneratedAssetGroup = memo(function GeneratedAssetGroup({
-  assets,
-}: {
-  assets: GeneratedAssetImage[];
-}) {
-  return (
-    <AttachmentGroup className="max-w-full gap-2">
-      {assets.map((asset) => (
-        <Attachment key={asset.name} orientation="vertical">
-          <AttachmentMedia variant="image">
-            <Image
-              src={asset.url}
-              alt={asset.name}
-              fill
-              unoptimized
-              sizes="32px"
-              className="size-full object-cover"
-            />
-          </AttachmentMedia>
-
-          <AttachmentContent>
-            <AttachmentTitle>{asset.name}</AttachmentTitle>
-          </AttachmentContent>
-
-          <AttachmentTrigger
-            render={
-              <a
-                href={asset.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={`Open ${asset.name}`}
-              />
-            }
-          />
-        </Attachment>
-      ))}
-    </AttachmentGroup>
-  );
-});
-
 type MessageActionsProps = {
   message: ChatMessage;
   busy: boolean;
@@ -403,10 +243,11 @@ function MessageActions({
   onRegenerate,
 }: MessageActionsProps) {
   return (
-    <MessageFooter
+    <div
       className={cn(
+        "flex max-w-full items-center text-xs font-medium text-muted-foreground",
         message.role === "user" &&
-        "opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100",
+          "opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100",
       )}
     >
       <Button
@@ -455,23 +296,17 @@ function MessageActions({
           <RefreshCcwIcon />
         </Button>
       )}
-    </MessageFooter>
+    </div>
   );
 }
 
 type AssistantMessagePartProps = {
   part: ChatMessagePart;
   busy: boolean;
-  assetProgress?: DataPart["asset-progress"];
   onSubmitUserInput: (
     toolCallId: string,
     output: UserInputResponse,
   ) => void | PromiseLike<void>;
-};
-
-type DraftAnswer = {
-  selectedOptionId?: string;
-  text?: string;
 };
 
 const UserInputRequest = memo(function UserInputRequest({
@@ -486,19 +321,16 @@ const UserInputRequest = memo(function UserInputRequest({
     output: UserInputResponse,
   ) => void | PromiseLike<void>;
 }) {
-  const [drafts, setDrafts] = useState<Record<string, DraftAnswer>>({});
   const [submitting, setSubmitting] = useState(false);
 
   if (part.state === "output-available") {
     return (
-      <div className="my-1.5 space-y-1.5">
-        <Marker role="status">
-          <MarkerIcon className="grid size-4 place-items-center">
-            <CircleIcon className="size-2 fill-current" />
-          </MarkerIcon>
-          <MarkerContent>Answered agent question</MarkerContent>
-        </Marker>
-        <div className="ml-5 space-y-1 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
+      <Collapsible defaultOpen className="my-1 text-xs">
+        <CollapsibleTrigger className="flex items-center gap-2 text-muted-foreground transition-colors hover:text-foreground">
+          <CircleCheckIcon className="size-3.5 shrink-0" />
+          <span>Answered the agent’s questions</span>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="mt-1.5 space-y-1 pl-5.5 text-xs">
           {part.output.answers.map((answer) => {
             const question = part.input.questions.find(
               (item) => item.id === answer.questionId,
@@ -511,58 +343,76 @@ const UserInputRequest = memo(function UserInputRequest({
                 <span className="text-muted-foreground">
                   {question?.header || answer.questionId}:
                 </span>{" "}
-                {answer.text || option?.label || answer.selectedOptionId}
+                <span className="text-foreground">
+                  {answer.text || option?.label || answer.selectedOptionId}
+                </span>
               </p>
             );
           })}
-        </div>
-      </div>
+        </CollapsibleContent>
+      </Collapsible>
     );
   }
 
   if (part.state === "output-error" || part.state === "output-denied") {
     return (
-      <Marker role="status">
-        <MarkerIcon className="grid size-4 place-items-center">
-          <AlertOctagonIcon className="text-destructive" />
-        </MarkerIcon>
-        <MarkerContent className="text-destructive">
-          Could not submit the answer
-        </MarkerContent>
-      </Marker>
+      <div className="my-1 flex items-center gap-2 text-xs text-destructive">
+        <AlertOctagonIcon className="size-3.5 shrink-0" />
+        <span>Could not submit the answer</span>
+      </div>
     );
   }
 
   if (part.state !== "input-available") {
     return (
-      <Marker role="status">
-        <MarkerIcon className="grid size-4 place-items-center">
-          <Loader size={14} className="text-bloom" />
-        </MarkerIcon>
-        <MarkerContent className="shimmer shimmer-color-bloom">
-          Preparing a question
-        </MarkerContent>
-      </Marker>
+      <div className="my-1 flex items-center gap-2 text-xs text-muted-foreground">
+        <LoaderCircleIcon className="size-3.5 shrink-0 animate-spin text-primary" />
+        <span>Preparing a question</span>
+      </div>
     );
   }
 
-  const ready = part.input.questions.every((question) => {
-    const draft = drafts[question.id];
-    return Boolean(draft?.selectedOptionId || draft?.text?.trim());
-  });
+  const questions = part.input.questions;
+  const disabled = submitting || busy;
+  const items = questions.map((question) => ({
+    name: question.id,
+    required: true,
+    choices: question.options?.map((option) => ({
+      value: option.id,
+      disabled,
+    })),
+  }));
 
-  const submit = async () => {
-    if (!ready || submitting || busy) return;
-    const answers = part.input.questions.map((question) => {
-      const draft = drafts[question.id] ?? {};
-      return {
-        questionId: question.id,
-        ...(draft.selectedOptionId
-          ? { selectedOptionId: draft.selectedOptionId }
-          : {}),
-        ...(draft.text?.trim() ? { text: draft.text.trim() } : {}),
-      };
-    });
+  const submit = async (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (disabled) return;
+
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    const selected = new Map(
+      Array.from(
+        form.querySelectorAll<HTMLInputElement>('input[type="radio"]:checked'),
+        ({ name, value }) => [name, value] as const,
+      ),
+    );
+    const answers = questions.flatMap<UserInputResponse["answers"][number]>(
+      (question) => {
+        // Native form values share a name for choices and freeform answers.
+        const selectedOptionId = selected.get(question.id);
+        if (
+          selectedOptionId &&
+          question.options?.some(({ id }) => id === selectedOptionId)
+        ) {
+          return [{ questionId: question.id, selectedOptionId }];
+        }
+        const value = values.get(question.id);
+        const text = typeof value === "string" ? value.trim() : "";
+        return question.allowFreeText && text
+          ? [{ questionId: question.id, text }]
+          : [];
+      },
+    );
+    if (answers.length !== questions.length) return;
 
     setSubmitting(true);
     try {
@@ -576,364 +426,90 @@ const UserInputRequest = memo(function UserInputRequest({
   };
 
   return (
-    <div className="my-2 space-y-4 rounded-xl border bg-muted/30 p-3">
-      {part.input.questions.map((question) => {
-        const draft = drafts[question.id] ?? {};
-        return (
-          <fieldset key={question.id} className="space-y-2">
-            <legend className="text-xs font-medium text-muted-foreground">
+    <Questionnaire
+      items={items}
+      aria-label="Bloom’s questions"
+      aria-busy={submitting}
+      className="my-2 rounded-xl border bg-muted/30 p-3"
+      onSubmit={submit}
+    >
+      {questions.length > 1 && <QuestionnaireProgress />}
+      {questions.map((question) => (
+        <QuestionnaireItem key={question.id} name={question.id} required>
+          <QuestionnaireTitle>
+            <span className="mb-1 block text-xs text-muted-foreground">
               {question.header}
-            </legend>
-            <p className="text-sm font-medium text-foreground">
-              {question.question}
-            </p>
-
-            {question.options && (
-              <div className="grid gap-2 sm:grid-cols-2">
-                {question.options.map((option) => {
-                  const selected = draft.selectedOptionId === option.id;
-                  return (
-                    <Button
-                      key={option.id}
-                      type="button"
-                      variant={selected ? "secondary" : "outline"}
-                      className="h-auto min-h-9 justify-start whitespace-normal px-3 py-2 text-left"
-                      aria-pressed={selected}
-                      disabled={submitting || busy}
-                      onClick={() =>
-                        setDrafts((current) => ({
-                          ...current,
-                          [question.id]: { selectedOptionId: option.id },
-                        }))
-                      }
-                    >
-                      <span>
-                        <span className="block">{option.label}</span>
-                        {option.description && (
-                          <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
-                            {option.description}
-                          </span>
-                        )}
-                      </span>
-                    </Button>
-                  );
-                })}
-              </div>
-            )}
-
+            </span>
+            {question.question}
+          </QuestionnaireTitle>
+          <QuestionnaireChoices>
+            {question.options?.map((option) => (
+              <QuestionnaireChoice
+                key={option.id}
+                value={option.id}
+                disabled={disabled}
+              >
+                <span className="font-medium">{option.label}</span>
+                {option.description && (
+                  <QuestionnaireChoiceDescription>
+                    {option.description}
+                  </QuestionnaireChoiceDescription>
+                )}
+              </QuestionnaireChoice>
+            ))}
             {question.allowFreeText && (
-              <Textarea
-                value={draft.text ?? ""}
-                rows={question.options ? 2 : 3}
-                className="min-h-14 resize-none bg-background"
-                placeholder={
-                  question.options ? "Or describe another choice…" : "Your answer…"
-                }
+              <QuestionnaireInput
                 aria-label={`${question.header} answer`}
-                disabled={submitting || busy}
-                onChange={(event) =>
-                  setDrafts((current) => ({
-                    ...current,
-                    [question.id]: { text: event.target.value },
-                  }))
+                placeholder={
+                  question.options?.length
+                    ? "Or type another answer…"
+                    : "Your answer…"
                 }
+                maxLength={2_000}
+                disabled={disabled}
               />
             )}
-          </fieldset>
-        );
-      })}
-
-      <Button
-        type="button"
-        disabled={!ready || submitting || busy}
-        onClick={() => void submit()}
-      >
-        {submitting ? "Submitting…" : "Continue"}
-      </Button>
-    </div>
+          </QuestionnaireChoices>
+          <QuestionnaireError />
+        </QuestionnaireItem>
+      ))}
+      <QuestionnaireActions>
+        <QuestionnairePrevious disabled={disabled} />
+        <QuestionnaireNext disabled={disabled} />
+        <QuestionnaireSubmit disabled={disabled}>
+          {submitting ? "Submitting…" : "Continue"}
+        </QuestionnaireSubmit>
+      </QuestionnaireActions>
+    </Questionnaire>
   );
 });
 
 const AssistantMessagePart = memo(function AssistantMessagePart({
   part,
   busy,
-  assetProgress,
   onSubmitUserInput,
 }: AssistantMessagePartProps) {
   if (part.type === "text") {
     return (
-      <Bubble variant="ghost">
-        <BubbleContent>
-          <Markdown mode={part.state === "streaming" ? "streaming" : "static"}>
-            {part.text}
-          </Markdown>
-        </BubbleContent>
-      </Bubble>
-    );
-  }
-
-  if (part.type === "data-context-compaction") {
-    return (
-      <Marker variant="separator">
-        <MarkerContent>Conversation compacted</MarkerContent>
-      </Marker>
+      <div className="ml-1 text-sm leading-relaxed wrap-break-word text-foreground/90">
+        <Markdown
+          className="space-y-2.5"
+          mode={part.state === "streaming" ? "streaming" : "static"}
+        >
+          {part.text}
+        </Markdown>
+      </div>
     );
   }
 
   if (part.type === "tool-requestUserInput") {
     return (
-      <UserInputRequest
-        part={part}
-        busy={busy}
-        onSubmit={onSubmitUserInput}
-      />
-    );
-  }
-
-  if (
-    part.type === "tool-generateAsset" &&
-    part.state === "output-available" &&
-    !("error" in part.output)
-  ) {
-    const assets = part.output.assets;
-    const successful = assets.flatMap((asset) =>
-      asset.status === "success"
-        ? [{ name: asset.name, url: asset.url }]
-        : [],
-    );
-    const failed = assets.flatMap((asset) =>
-      asset.status === "error"
-        ? [{ name: asset.name, message: asset.error.message }]
-        : [],
-    );
-    const state = successful.length > 0 ? "complete" : "error";
-
-    return (
-      <div className="my-1.5 flex w-full flex-col gap-2 overflow-hidden">
-        <Marker role="status">
-          <MarkerIcon className="grid size-4 place-items-center">
-            {state === "complete" ? (
-              <CircleIcon className="size-2 fill-current" />
-            ) : (
-              <AlertOctagonIcon className="text-destructive" />
-            )}
-          </MarkerIcon>
-          <MarkerContent className={cn(state === "error" && "text-destructive")}>
-            {getToolActivityLabel(part, state)}
-          </MarkerContent>
-        </Marker>
-        {successful.length > 0 && (
-          <GeneratedAssetGroup assets={successful} />
-        )}
-        {failed.map((asset) => (
-          <Marker key={asset.name} role="status">
-            <MarkerIcon className="grid size-4 place-items-center">
-              <AlertOctagonIcon className="size-3.5 text-destructive" />
-            </MarkerIcon>
-            <MarkerContent className="text-destructive">
-              <span className="flex min-w-0 flex-col">
-                <span>{asset.name} failed</span>
-                <span className="text-xs">{asset.message}</span>
-              </span>
-            </MarkerContent>
-          </Marker>
-        ))}
-      </div>
-    );
-  }
-
-  if (
-    part.type === "tool-webScrape" &&
-    part.state === "output-available" &&
-    !("error" in part.output)
-  ) {
-    const output = part.output;
-    const target = part.input?.url || "the captured page";
-
-    return (
-      <div className="my-1.5 space-y-2 overflow-hidden flex flex-col w-full">
-        <Marker role="status">
-          <MarkerIcon className="grid size-4 place-items-center">
-            <CircleIcon />
-          </MarkerIcon>
-          <MarkerContent>
-            {getToolActivityLabel(part, "complete")}
-          </MarkerContent>
-        </Marker>
-        {output.screenshots.length > 0 && (
-          <div className="flex w-full gap-2 overflow-x-auto scrollbar-thin scrollbar-gutter-stable">
-            {output.screenshots.map((screenshot, index) => (
-              <a
-                key={screenshot.url}
-                href={screenshot.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block min-w-1/2 overflow-hidden rounded-xl border bg-muted transition-opacity hover:opacity-90"
-              >
-                <Image
-                  src={screenshot.url}
-                  alt={`${screenshot.name}: browser capture ${index + 1} of ${target}`}
-                  width={960}
-                  height={600}
-                  unoptimized
-                  className="h-auto max-h-80 w-full object-contain"
-                />
-                <span className="block border-t px-2 py-1 text-xs text-muted-foreground">
-                  {screenshot.name}
-                </span>
-              </a>
-            ))}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (isToolActivityPart(part)) {
-    const outputError = getToolFailureMessage(part);
-    const failed =
-      part.state === "output-error" ||
-      part.state === "output-denied" ||
-      outputError !== null;
-    const complete = part.state === "output-available" && !outputError;
-    const state = failed ? "error" : complete ? "complete" : "loading";
-    const toolIcon = getToolActivityIcon(part);
-    const verification = part.type === "tool-finishBuild" && part.state === "output-available" && "verified" in part.output
-      ? part.output
-      : null;
-    const review = verification?.verified.find(check => check.startsWith("Visual review: "));
-
-    return (
-      <Marker role="status">
-        <MarkerIcon
-          className={cn(
-            "grid size-4 place-items-center",
-            state === "loading" && "text-bloom",
-            state === "error" && "text-destructive",
-          )}
-        >
-          {toolIcon ?? (state === "loading" ? (
-            <Loader size={14} className="text-bloom" />
-          ) : state === "complete" ? (
-            <CircleIcon className="size-2 fill-current" />
-          ) : (
-            <AlertOctagonIcon className="text-destructive" />
-          ))}
-        </MarkerIcon>
-        <MarkerContent
-          className={cn(
-            state === "loading" && "shimmer shimmer-color-bloom",
-            state === "error" && "text-destructive",
-          )}
-        >
-          <span className="flex min-w-0 flex-col">
-            <span>
-              {getToolActivityLabel(part, state)}
-              {state === "loading" && assetProgress && (
-                <> · {assetProgress.processed} of {assetProgress.total} processed</>
-              )}
-            </span>
-            {outputError && (
-              <span className="text-xs text-destructive">{outputError}</span>
-            )}
-            {review && <span className="text-xs text-muted-foreground">{review}</span>}
-          </span>
-        </MarkerContent>
-      </Marker>
-    );
-  }
-
-  if (part.type === "data-file-changes") {
-    const loading = part.data.status === STATUS.LOADING;
-    const complete = part.data.status === STATUS.COMPLETE;
-    const state = loading ? "loading" : complete ? "complete" : "error";
-    const action = getFileActionLabel(state);
-    const fileCount = part.data.files.length;
-    const singleFile = fileCount === 1 ? part.data.files[0]?.path : null;
-
-    return (
-      <Trace>
-        <TraceLine status={loading ? "running" : !complete ? "error" : undefined}>
-          <TraceIcon>
-            {loading ? (
-              <Loader size={14} className="text-bloom" />
-            ) : complete ? (
-              <FilePenIcon />
-            ) : (
-              <AlertOctagonIcon />
-            )}
-          </TraceIcon>
-          <TraceTitle>
-            {action}{" "}
-            {singleFile ? (
-              singleFile
-            ) : loading ? (
-              <>
-                <NumberFlow value={fileCount} />
-                {" "}{fileCount === 1 ? "file" : "files"}
-              </>
-            ) : (
-              fileCount + " " + (fileCount === 1 ? "file" : "files")
-            )}
-          </TraceTitle>
-        </TraceLine>
-      </Trace>
-    );
-  }
-
-  if (part.type === "data-shell") {
-    const loading = part.data.status === STATUS.LOADING;
-    const complete = part.data.status === STATUS.COMPLETE;
-    const label = part.data.purpose || [part.data.command, ...part.data.args].join(" ");
-
-    return (
-      <Marker role="status">
-        <MarkerIcon className="grid size-4 place-items-center">
-          {loading ? (
-            <Loader size={14} className="text-bloom" />
-          ) : complete ? (
-            <CircleIcon className="size-2 fill-current" />
-          ) : (
-            <AlertOctagonIcon className="text-destructive" />
-          )}
-        </MarkerIcon>
-        <MarkerContent
-          className={cn(
-            loading && "shimmer shimmer-color-bloom",
-            !loading && !complete && "text-destructive",
-          )}
-        >
-          <span className="flex flex-col">
-            <span>{loading ? label : complete ? `${label} completed` : `${label} failed`}</span>
-            {!loading && part.data.durationMs !== undefined && (
-              <span className="text-xs text-muted-foreground">
-                {(part.data.durationMs / 1000).toFixed(1)}s
-                {part.data.exitCode !== undefined ? ` · exit ${part.data.exitCode}` : ""}
-                {part.data.outputTruncated ? " · output shortened" : ""}
-              </span>
-            )}
-          </span>
-        </MarkerContent>
-      </Marker>
+      <UserInputRequest part={part} busy={busy} onSubmit={onSubmitUserInput} />
     );
   }
 
   return null;
 });
-
-function AssistantParts({ parts, busy, onSubmitUserInput }: {
-  parts: ChatMessagePart[];
-} & Pick<AssistantMessagePartProps, "busy" | "onSubmitUserInput">) {
-  const progress = new Map(parts.flatMap(part => part.type === "data-asset-progress"
-    ? [[part.data.toolCallId, part.data] as const] : []));
-  return parts.map((part, index) => <AssistantMessagePart
-    key={"toolCallId" in part ? part.toolCallId : `${part.type}:${index}`}
-    part={part}
-    busy={busy}
-    assetProgress={part.type === "tool-generateAsset" ? progress.get(part.toolCallId) : undefined}
-    onSubmitUserInput={onSubmitUserInput}
-  />);
-}
 
 type ChatMessageItemProps = {
   projectId: string;
@@ -965,100 +541,107 @@ const ChatMessageItem = memo(function ChatMessageItem({
 }: ChatMessageItemProps) {
   const isUserMessage = message.role === "user";
   const attachments = isUserMessage ? getMessageFiles(message) : [];
+  const images = attachments.filter((part) => isImageMediaType(part.mediaType));
+  const files = images.length
+    ? attachments.filter((part) => !isImageMediaType(part.mediaType))
+    : attachments;
   const text = isUserMessage ? getMessageText(message) : "";
-  const selections = isUserMessage ? message.metadata?.selections ?? [] : [];
-  const grouped = message.parts.some(part => part.type === "data-activity");
-  const renderParts = (parts: ChatMessagePart[]) => (
-    <AssistantParts parts={parts} busy={busy} onSubmitUserInput={onSubmitUserInput} />
-  );
+  const selections = isUserMessage ? (message.metadata?.selections ?? []) : [];
+  const details = activityDetails(message.parts);
 
   return (
-    <Message align={isUserMessage ? "end" : "start"}>
-      <MessageContent className={cn("gap-1.5", isUserMessage && "group py-2")}>
-        {isUserMessage ? (
-          <>
-            {attachments.length > 0 && (
-              <AttachmentGroup className="max-w-full">
-                {attachments.map((part, index) => (
-                  <MessageAttachment
-                    key={`${message.id}:file:${index}`}
-                    part={part}
-                    editing={editing}
-                  />
-                ))}
-              </AttachmentGroup>
-            )}
+    <div
+      className={cn(
+        "group relative flex flex-col w-full gap-2 text-sm",
+        isUserMessage && "items-end gap-0.75 pt-2",
+      )}
+    >
+      {isUserMessage ? (
+        <>
+          {images.length > 0 && (
+            <MessageImages images={images} editing={editing} />
+          )}
+          {files.length > 0 && (
+            <AttachmentGroup className="max-w-full">
+              {files.map((part, index) => (
+                <MessageAttachment
+                  key={`${message.id}:file:${index}`}
+                  part={part}
+                  editing={editing}
+                />
+              ))}
+            </AttachmentGroup>
+          )}
 
-            {selections.length > 0 && (
-              <div className="flex max-w-full flex-wrap justify-end gap-1.5">
-                {selections.map((selection) => (
-                  <span
-                    key={selectionKey(selection)}
-                    title={selection.text || selection.selector}
-                    className="inline-flex max-w-56 items-center gap-1 rounded-md bg-bloom/10 px-1.5 py-0.5 text-xs font-medium text-bloom"
-                  >
-                    <MousePointerClickIcon className="size-3 shrink-0" />
-                    <span className="truncate">{selectionLabel(selection)}</span>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {text && (
-              <Bubble>
-                <BubbleContent
-                  className={cn(
-                    "relative overflow-visible rounded-2xl ring-2 ring-offset-2 ring-offset-background transition-shadow",
-                    editing ? "ring-primary" : "ring-transparent",
-                  )}
+          {selections.length > 0 && (
+            <div className="flex max-w-full flex-wrap justify-end gap-1.5">
+              {selections.map((selection) => (
+                <span
+                  key={selectionKey(selection)}
+                  title={selection.text || selection.selector}
+                  className="inline-flex max-w-56 items-center gap-1 rounded-md bg-primary/10 px-1.5 py-0.5 text-xs font-medium text-primary"
                 >
-                  <svg
-                    aria-hidden="true"
-                    width="18"
-                    height="14"
-                    viewBox="0 0 18 14"
-                    className="absolute right-[2.5px] -bottom-px z-10 translate-x-1/2 fill-bloom"
-                  >
-                    <path d="M0.866025 8.80383L11.2583 0.803833C11.2583 0.803833 12.0621 9.5 17.2583 13.1961C12.0621 13.1961 0.866025 8.80383 0.866025 8.80383Z" />
-                  </svg>
-                  {text}
-                </BubbleContent>
-              </Bubble>
-            )}
-          </>
-        ) : (
-          message.parts.map((part, index) => {
-            if (part.type === "data-activity") {
-              return <ChatRunActivity
-                key={part.data.runId}
-                projectId={projectId}
-                activity={part.data}
-                liveParts={part.data.finishedAt === null ? getActivityDetails(message.parts, part.data.runId) : undefined}
-                renderParts={renderParts}
-              />;
-            }
-            if (grouped && isActivityDetail(part)) return null;
-            return <AssistantMessagePart key={`${part.type}:${index}`} part={part} busy={busy} onSubmitUserInput={onSubmitUserInput} />;
-          })
-        )}
+                  <MousePointerClickIcon className="size-3 shrink-0" />
+                  <span className="truncate">{selectionLabel(selection)}</span>
+                </span>
+              ))}
+            </div>
+          )}
 
-        {showActions && (
-          <MessageActions
-            message={message}
-            busy={busy}
-            onCopy={onCopy}
-            onDelete={onDelete}
-            onEdit={onEdit}
-            onRegenerate={onRegenerate}
-          />
-        )}
-      </MessageContent>
-    </Message>
+          {text && (
+            <div
+              className={cn(
+                "flex w-fit max-w-11/12 min-w-0 flex-col overflow-hidden rounded-2xl rounded-br-sm bg-muted px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground transition-shadow",
+                editing && "bg-accent ring-2 ring-primary ring-inset",
+              )}
+            >
+              <UserText text={text} />
+            </div>
+          )}
+        </>
+      ) : (
+        message.parts.map((part, index) =>
+          part.type === "data-activity" ? (
+            <ChatRunActivity
+              key={part.data.runId}
+              projectId={projectId}
+              activity={part.data}
+              liveParts={
+                part.data.finishedAt === null
+                  ? getActivityDetails(message.parts, part.data.runId)
+                  : undefined
+              }
+            />
+          ) : details.has(index) ? null : (
+            <AssistantMessagePart
+              key={
+                "toolCallId" in part ? part.toolCallId : `${part.type}:${index}`
+              }
+              part={part}
+              busy={busy}
+              onSubmitUserInput={onSubmitUserInput}
+            />
+          ),
+        )
+      )}
+
+      {showActions && (
+        <MessageActions
+          message={message}
+          busy={busy}
+          onCopy={onCopy}
+          onDelete={onDelete}
+          onEdit={onEdit}
+          onRegenerate={onRegenerate}
+        />
+      )}
+    </div>
   );
 });
 
 export const ChatMessages = memo(function ChatMessages({
-  projectId, failedRuns,
+  projectId,
+  failedRuns,
   messages,
   busy,
   editingMessageId,
@@ -1069,7 +652,6 @@ export const ChatMessages = memo(function ChatMessages({
 }: ChatMessagesProps) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-
 
   const copyMessage = useCallback(async (message: ChatMessage) => {
     const text = getMessageText(message);
@@ -1118,45 +700,77 @@ export const ChatMessages = memo(function ChatMessages({
 
   return (
     <>
-      <div className="scrollbar-thin scrollbar-gutter-stable flex size-full min-h-0 flex-col-reverse overflow-y-auto">
-        {messages.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-4">
-            <BloomLogo className="size-10 text-foreground motion-safe:animate-[spin_24s_linear_infinite]" />
-            <p className="max-w-2/3 text-center text-sm text-muted-foreground">
-              Describe what you want Bloom to create or change.
-            </p>
-          </div>
-        ) : (
-          <div className="mt-auto w-full max-w-2xl self-center p-4 pb-10">
-            {messages.map((message, index) => (
-              <Fragment key={message.id}>
-                <ChatMessageItem
-                  projectId={projectId}
-                  message={message}
-                  busy={busy}
-                  editing={editingMessageId === message.id}
-                  showActions={!busy || index !== messages.length - 1}
-                  onCopy={copyMessage}
-                  onDelete={setDeleteId}
-                  onEdit={onEdit}
-                  onRegenerate={regenerateMessage}
-                  onSubmitUserInput={onSubmitUserInput}
-                />
-                {failedRuns.filter(run => run.targetMessageId === message.id).map(run => (
-                  <div key={run.id} className="my-2">
-                    <ChatRunActivity projectId={projectId}
-                      activity={{ runId: run.id, startedAt: run.startedAt, finishedAt: run.finishedAt }}
-                      outcome={run.status === "STOPPED" ? "Stopped" : "Failed"}
-                      renderParts={parts => <AssistantParts parts={parts} busy={busy} onSubmitUserInput={onSubmitUserInput} />}
+      {messages.length ? (
+        <MessageScrollerProvider
+          key={projectId}
+          autoScroll
+          defaultScrollPosition="end"
+        >
+          <MessageScroller>
+            <MessageScrollerViewport className="scroll-fade-y!">
+              <MessageScrollerContent
+                aria-busy={busy}
+                className="mx-auto w-full max-w-2xl gap-0 px-2.25 pt-3 pb-5 md:px-5 md:pb-3.5"
+              >
+                {messages.map((message, index) => (
+                  <MessageScrollerItem
+                    key={message.id}
+                    messageId={message.id}
+                    scrollAnchor={message.role === "user"}
+                  >
+                    <ChatMessageItem
+                      projectId={projectId}
+                      message={message}
+                      busy={busy}
+                      editing={editingMessageId === message.id}
+                      showActions={!busy || index !== messages.length - 1}
+                      onCopy={copyMessage}
+                      onDelete={setDeleteId}
+                      onEdit={onEdit}
+                      onRegenerate={regenerateMessage}
+                      onSubmitUserInput={onSubmitUserInput}
                     />
-                    {run.error && <p className="text-xs text-muted-foreground">{run.error}</p>}
-                  </div>
+                    {failedRuns
+                      .filter((run) => run.targetMessageId === message.id)
+                      .map((run) => (
+                        <div key={run.id} className="my-2">
+                          <ChatRunActivity
+                            projectId={projectId}
+                            activity={{
+                              runId: run.id,
+                              startedAt: run.startedAt,
+                              finishedAt: run.finishedAt,
+                            }}
+                            outcome={
+                              run.status === "STOPPED" ? "Stopped" : "Failed"
+                            }
+                          />
+                          {run.error && (
+                            <p className="text-xs text-muted-foreground">
+                              {run.error}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                  </MessageScrollerItem>
                 ))}
-              </Fragment>
-            ))}
-          </div>
-        )}
-      </div>
+              </MessageScrollerContent>
+            </MessageScrollerViewport>
+            <MessageScrollerButton aria-label="Jump to latest message" />
+          </MessageScroller>
+        </MessageScrollerProvider>
+      ) : (
+        <Empty className="p-4">
+          <EmptyHeader className="gap-3">
+            <EmptyMedia className="mb-0">
+              <BloomLogo className="size-10 text-foreground motion-safe:animate-[spin_24s_linear_infinite]" />
+            </EmptyMedia>
+            <EmptyDescription className="max-w-2/3">
+              Describe what you want Bloom to create or change.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      )}
 
       <AlertDialog
         open={deleteId !== null}

@@ -70,5 +70,3 @@ export function getActivityDetails(parts: ChatPart[], runId: string) {
   const details = activityDetails(run);
   return visibleActivityParts(run.filter((_, index) => details.has(index)));
 }
-
-export { isStep as isActivityDetail };
