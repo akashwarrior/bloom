@@ -13,7 +13,7 @@ const source = String.raw`
   if (typeof window === "undefined" || window.parent === window) return;
 
   var INTERNAL = /^(?:InnerLayoutRouter|OuterLayoutRouter|RenderFromTemplateContext|LoadingBoundary|ErrorBoundaryHandler|GlobalError|ClientPageRoot|ClientSegmentRoot|HotReload|ServerRoot|Root|Head|MetadataOutlet|SegmentViewNode|SegmentStateProvider|SegmentTrieNode|Suspense|Fragment|StrictMode|Link|LinkComponent|Image|ImageElement|Script)$|Provider$|Context$|Boundary$|Router$|ScrollAnd.*FocusHandler|^__|^Dev|Overlay/;
-  var PROPS = ["position", "display", "flexDirection", "alignItems", "justifyContent", "width", "height", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "marginTop", "marginRight", "marginBottom", "marginLeft", "gap", "fontFamily", "fontWeight", "fontSize", "lineHeight", "letterSpacing", "color", "fontStyle", "textAlign", "opacity", "borderRadius", "backgroundColor", "boxShadow"];
+  var PROPS = ["fontFamily", "fontSize", "color", "opacity", "backgroundColor"];
   var COLOR_VALUE = /^(?:#[0-9a-f]{3,8}|rgba?\(|hsla?\(|oklch\(|oklab\(|lab\(|lch\(|color\(|var\()/i;
   var COLOR_TOKEN = /^--(background|foreground|primary|primary-foreground|secondary|secondary-foreground|muted|muted-foreground|accent|accent-foreground|card|card-foreground|border|surface-\d+(?:-foreground|-muted)?)$/;
   var FONT_TOKENS = ["display", "heading", "sans", "serif", "mono"];
@@ -163,16 +163,7 @@ const source = String.raw`
     var computed = getComputedStyle(element);
     var styles = {};
     PROPS.forEach(function (prop) { styles[prop] = computed[prop]; });
-    var rect = element.getBoundingClientRect();
-    styles.width = rect.width + "px";
-    styles.height = rect.height + "px";
-    var ancestors = [];
-    var node = element.parentElement;
-    while (node && node !== document.body && node !== document.documentElement && ancestors.length < 8) {
-      ancestors.push({ tag: node.tagName.toLowerCase(), component: componentsOf(node)[0] || null });
-      node = node.parentElement;
-    }
-    return { styles: styles, textEditable: textEditable(element), ancestors: ancestors, tokens: tokens };
+    return { styles: styles, textEditable: textEditable(element), tokens: tokens };
   }
 
   function makeBox(color, fill, dashed) {
@@ -190,10 +181,10 @@ const source = String.raw`
     root = document.createElement("div");
     root.setAttribute("data-bloom-inspector", "");
     root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
-    var hover = makeBox("#7c3aed", "rgba(124,58,237,0.08)", false);
+    var hover = makeBox("#2851ff", "rgba(40,81,255,0.06)", true);
     hoverBox = hover[0];
     hoverLabel = hover[1];
-    var select = makeBox("#2563eb", "transparent", false);
+    var select = makeBox("#2851ff", "transparent", false);
     selectBox = select[0];
     selectLabel = select[1];
     style = document.createElement("style");
@@ -213,9 +204,7 @@ const source = String.raw`
     box.style.width = rect.width + "px";
     box.style.height = rect.height + "px";
     label.textContent = text;
-    label.style.display = "block";
-    label.style.left = Math.max(4, rect.left) + "px";
-    label.style.top = (rect.top > 22 ? rect.top - 20 : Math.min(window.innerHeight - 20, rect.bottom + 4)) + "px";
+    label.style.display = "none";
   }
 
   function nameTag(element) {
@@ -235,6 +224,7 @@ const source = String.raw`
     if (selected) {
       var size = selected.getBoundingClientRect();
       place(selectBox, selectLabel, selected, selected.tagName.toLowerCase() + "  " + Math.round(size.width) + "×" + Math.round(size.height));
+      post({ type: "rect", rect: { left: size.left, top: size.top, width: size.width, height: size.height } });
     } else {
       place(selectBox, selectLabel, null, "");
     }
@@ -476,10 +466,6 @@ const source = String.raw`
       commit();
     } else if (data.type === "deselect") {
       select(null);
-    } else if (data.type === "select-ancestor" && selected) {
-      var node = selected;
-      for (var i = 0; i < data.depth && node.parentElement && node.parentElement !== document.body; i++) node = node.parentElement;
-      select(node);
     } else if (data.type === "select-selector" && active && persist) {
       var found = null;
       try { found = document.querySelector(data.selector); } catch (error) {}

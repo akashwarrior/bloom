@@ -16,11 +16,15 @@ type DesignPatchResult =
   | { ok: true; path: string; content: string; line: number; classes: string[] }
   | { ok: false; error: string };
 
-const BREAKPOINT_VARIANT = /^(?:sm|md|lg|xl|2xl|min-\[[^\]]+\]|max-\w+|max-\[[^\]]+\]):/;
+const BREAKPOINT_VARIANT =
+  /^(?:sm|md|lg|xl|2xl|min-\[[^\]]+\]|max-\w+|max-\[[^\]]+\]):/;
 
 /** A tailwind-merge that knows the project's own theme names (text-2xl, bg-primary, shadow-sm, ...). */
 function projectMerger(files: SourceFile[]) {
-  const css = files.filter((file) => file.path.endsWith(".css")).map((file) => file.content).join("\n");
+  const css = files
+    .filter((file) => file.path.endsWith(".css"))
+    .map((file) => file.content)
+    .join("\n");
   const names = (prefix: string) => [
     ...new Set(
       [...css.matchAll(new RegExp(`--${prefix}-([a-z0-9-]+?)\\s*:`, "g"))]
@@ -45,15 +49,25 @@ function projectMerger(files: SourceFile[]) {
 
 /** Two classes set the same property when each one overrides the other (leading-* survives a later text-size). */
 function sameProperty(a: string, b: string, merge: (value: string) => string) {
-  return !merge(`${a} ${b}`).split(" ").includes(a) && !merge(`${b} ${a}`).split(" ").includes(b);
+  return (
+    !merge(`${a} ${b}`).split(" ").includes(a) &&
+    !merge(`${b} ${a}`).split(" ").includes(b)
+  );
 }
 
-function mergeClasses(existing: string, added: string[], merge: (value: string) => string) {
-  const kept = existing.split(/\s+/).filter(Boolean).filter((name) => {
-    const base = name.replace(BREAKPOINT_VARIANT, "");
-    if (base !== name && base.includes(":")) return true;
-    return added.every((add) => !sameProperty(base, add, merge));
-  });
+function mergeClasses(
+  existing: string,
+  added: string[],
+  merge: (value: string) => string,
+) {
+  const kept = existing
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter((name) => {
+      const base = name.replace(BREAKPOINT_VARIANT, "");
+      if (base !== name && base.includes(":")) return true;
+      return added.every((add) => !sameProperty(base, add, merge));
+    });
   return [...new Set([...kept, ...added])].join(" ");
 }
 
@@ -62,7 +76,7 @@ function openingTagEnd(content: string, start: number) {
   let depth = 0;
   let quote: string | null = null;
   for (let index = start + 1; index < content.length; index += 1) {
-    const char = content[index]!;
+    const char = content[index];
     if (quote) {
       if (char === "\\") index += 1;
       else if (char === quote) quote = null;
@@ -76,25 +90,46 @@ function openingTagEnd(content: string, start: number) {
   return -1;
 }
 
-function anchorOffset(content: string, line: number, selection: ElementSelection, by: string) {
+function anchorOffset(
+  content: string,
+  line: number,
+  selection: ElementSelection,
+  by: string,
+) {
   const lines = content.split("\n");
-  const lineStart = lines.slice(0, line - 1).reduce((total, text) => total + text.length + 1, 0);
+  const lineStart = lines
+    .slice(0, line - 1)
+    .reduce((total, text) => total + text.length + 1, 0);
   const text = lines[line - 1] ?? "";
-  const words = selection.text.replace(/\s+/g, " ").trim().split(" ").slice(0, 4).join(" ");
-  const column = by === "classes"
-    ? Math.max(text.indexOf("className"), text.indexOf("class="), 0)
-    : Math.max(words ? text.indexOf(words) : 0, 0);
+  const words = selection.text
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .slice(0, 4)
+    .join(" ");
+  const column =
+    by === "classes"
+      ? Math.max(text.indexOf("className"), text.indexOf("class="), 0)
+      : Math.max(words ? text.indexOf(words) : 0, 0);
   return lineStart + column;
 }
 
-function openingTag(content: string, anchor: number, selection: ElementSelection) {
+function openingTag(
+  content: string,
+  anchor: number,
+  selection: ElementSelection,
+) {
   const head = content.slice(Math.max(0, anchor - 4000), anchor + 1);
   const offset = Math.max(0, anchor - 4000);
   const candidates = [...head.matchAll(/<([A-Za-z][\w.]*)/g)].reverse();
   for (const candidate of candidates) {
     const name = candidate[1]!;
     const start = offset + candidate.index!;
-    if (name.toLowerCase() !== selection.tag && !selection.components.includes(name)) continue;
+    if (
+      name.toLowerCase() !== selection.tag &&
+      !selection.components.includes(name)
+    )
+      continue;
     const end = openingTagEnd(content, start);
     if (end === -1) continue;
     if (end < anchor && content[end - 1] === "/") continue;
@@ -111,11 +146,14 @@ function classLiteral(content: string, from: number, to: number) {
   if (content[index] === "{") {
     index += 1;
     while (/\s/.test(content[index] ?? "")) index += 1;
-    const call = /^(?:cn|clsx|cx|twMerge|classNames)\(\s*/.exec(content.slice(index, index + 20));
+    const call = /^(?:cn|clsx|cx|twMerge|classNames)\(\s*/.exec(
+      content.slice(index, index + 20),
+    );
     if (call) index += call[0].length;
   }
   const quote = content[index];
-  if (quote !== '"' && quote !== "'" && quote !== "`") return "dynamic" as const;
+  if (quote !== '"' && quote !== "'" && quote !== "`")
+    return "dynamic" as const;
   const close = content.indexOf(quote, index + 1);
   if (close === -1 || close > to) return "dynamic" as const;
   const value = content.slice(index + 1, close);
@@ -124,29 +162,70 @@ function classLiteral(content: string, from: number, to: number) {
 }
 
 function jsxText(value: string) {
-  return /[{}<>]/.test(value) ? `{${JSON.stringify(value)}}` : value;
+  return /[{}<>&]/.test(value) ? `{${JSON.stringify(value)}}` : value;
+}
+
+/** Match a single text child inside this tag, including strings written by a previous edit. */
+function textLiteral(content: string, tag: { name: string; end: number }) {
+  const bodyStart = tag.end + 1;
+  const region = content.slice(bodyStart, bodyStart + 4_000);
+  const body = region.trimStart();
+  const match = /^(?:\{\s*("(?:[^"\\]|\\.)*")\s*\}|[^<>{}]+)/.exec(body);
+  if (!match) return null;
+  const closingTag = `</${tag.name}`;
+  const rest = body.slice(match[0].length).trimStart();
+  if (
+    !rest.startsWith(closingTag) ||
+    !/^\s*>/.test(rest.slice(closingTag.length))
+  )
+    return null;
+
+  const literal = match[0].trimEnd();
+  const start = bodyStart + region.length - body.length;
+  const end = start + literal.length;
+  if (!match[1]) return { start, end, value: literal };
+  try {
+    return { start, end, value: JSON.parse(match[1]) as string };
+  } catch {
+    return null;
+  }
 }
 
 /** Writes design-panel edits into the JSX that renders the selected element. */
-export function patchElementSource(files: SourceFile[], input: DesignPatchInput): DesignPatchResult {
+export function patchElementSource(
+  files: SourceFile[],
+  input: DesignPatchInput,
+): DesignPatchResult {
   const { owner, match } = locateElement(input.selection, files);
-  if (!owner) return { ok: false, error: "Couldn't find the component that renders this element." };
-  if (!match) return { ok: false, error: `Couldn't find this element inside ${owner.file.path}.` };
+  if (!owner)
+    return {
+      ok: false,
+      error: "Couldn't find the component that renders this element.",
+    };
+  if (!match)
+    return {
+      ok: false,
+      error: `Couldn't find this element inside ${owner.file.path}.`,
+    };
 
   let content = owner.file.content;
   const anchor = anchorOffset(content, match.line, input.selection, match.by);
   const tag = openingTag(content, anchor, input.selection);
-  if (!tag) return { ok: false, error: `Couldn't find the <${input.selection.tag}> tag in ${owner.file.path}.` };
+  if (!tag)
+    return {
+      ok: false,
+      error: `Couldn't find the <${input.selection.tag}> tag in ${owner.file.path}.`,
+    };
 
   if (input.text && input.text.from.trim() !== input.text.to.trim()) {
-    const from = input.text.from.trim();
-    const region = content.slice(tag.end + 1, tag.end + 1 + 4000);
-    const index = region.indexOf(from);
-    if (!from || index === -1) {
-      return { ok: false, error: "This text is built from code or spans several lines, so it can't be edited in place." };
+    const literal = textLiteral(content, tag);
+    if (!literal || literal.value.trim() !== input.text.from.trim()) {
+      return {
+        ok: false,
+        error: "Couldn't match a single text child in the selected element.",
+      };
     }
-    const at = tag.end + 1 + index;
-    content = `${content.slice(0, at)}${jsxText(input.text.to.trim())}${content.slice(at + from.length)}`;
+    content = `${content.slice(0, literal.start)}${jsxText(input.text.to.trim())}${content.slice(literal.end)}`;
   }
 
   const classes = DESIGN_PROPS.flatMap((prop) => {
@@ -159,14 +238,19 @@ export function patchElementSource(files: SourceFile[], input: DesignPatchInput)
     const merge = projectMerger(files);
     const literal = classLiteral(content, tag.nameEnd, tag.end);
     if (literal === "dynamic") {
-      return { ok: false, error: "This element's className is computed in code, so it can't be edited in place." };
+      return {
+        ok: false,
+        error:
+          "This element's className is computed in code, so it can't be edited in place.",
+      };
     }
     content = literal
       ? `${content.slice(0, literal.start)}${mergeClasses(literal.value, classes, merge)}${content.slice(literal.end)}`
       : `${content.slice(0, tag.nameEnd)} className="${classes.join(" ")}"${content.slice(tag.nameEnd)}`;
   }
 
-  if (content === owner.file.content) return { ok: false, error: "Nothing to apply." };
+  if (content === owner.file.content)
+    return { ok: false, error: "Nothing to apply." };
   return {
     ok: true,
     path: owner.file.path,

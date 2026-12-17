@@ -9,68 +9,30 @@ import type {
   ProjectChatSnapshot,
 } from "@/lib/project-chat/protocol";
 import { applyChatBranch, type ChatBranch } from "@/lib/project-chat/branch";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
 import {
-  Suspense,
-  use,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
+import { useRouter } from "next/navigation";
+import { catchError, type ErrorInfo } from "next/error";
 import { useChat } from "@ai-sdk/react";
-import { Provider as WorkbenchStateProvider } from "jotai";
 import { useQueryClient } from "@tanstack/react-query";
 import { DefaultChatTransport } from "ai";
-import {
-  ArrowDownLeftIcon,
-  ChevronDownIcon,
-  FolderKanbanIcon,
-  HistoryIcon,
-  LogOutIcon,
-  SettingsIcon,
-} from "lucide-react";
+import { CircleAlertIcon, RefreshCcwIcon } from "lucide-react";
 import { toast } from "sonner";
 
-import { BloomLogo } from "@/components/bloom-logo";
 import { ChatMessages } from "@/components/chat-messages";
-import { ProjectVersions } from "@/components/project-versions";
-import { ProjectWorkbench } from "@/components/project-workbench";
-import {
-  PreviewAddressBar,
-  WorkbenchViewSwitch,
-} from "@/components/workbench-controls";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { usePreferences } from "@/components/providers/preferences-provider";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
-import { useRenameProject } from "@/hooks/use-projects";
 import { refreshProject } from "@/lib/projects/query";
-import { BILLING_QUERY_KEY } from "@/lib/billing";
-import { useCompletionAlert } from "@/hooks/use-completion-alert";
-import { OUT_OF_CREDITS } from "@/lib/billing";
+import { BILLING_QUERY_KEY, OUT_OF_CREDITS } from "@/lib/billing";
 import { ensureResponseOk } from "@/lib/http";
-import { authClient } from "@/lib/auth-client";
-import {
-  CHAT_ATTACHMENT_ACCEPT,
-  MAX_CHAT_ATTACHMENTS,
-  MAX_CHAT_ATTACHMENTS_SIZE,
-  MAX_CHAT_ATTACHMENT_SIZE,
-  type ChatFilePart,
-} from "@/lib/assets";
+import type { ChatFilePart } from "@/lib/assets";
 import {
   discardProjectAsset,
   uploadProjectAssets,
@@ -88,7 +50,6 @@ import {
   selectionKey,
   type SendToChatDetail,
 } from "@/lib/design-mode/selection";
-import ChatSessionErrorBoundary from "./chat-session-error-boundary";
 import {
   PromptInputAddButton,
   PromptInputMeter,
@@ -107,16 +68,73 @@ import {
   type PromptMessage,
 } from "@/components/prompt-input/prompt-input";
 
-type ProjectChatProps = {
-  projectId: string;
-  projectTitle: string;
-  initialMessages: Promise<ProjectChatMessage[]>;
-  user: {
-    name: string;
-    email: string;
-    image?: string | null;
-  };
-};
+function playChime() {
+  const context = new AudioContext();
+  const start = context.currentTime;
+  for (const [index, frequency] of [660, 880].entries()) {
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    const at = start + index * 0.12;
+    oscillator.type = "sine";
+    oscillator.frequency.value = frequency;
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(0.12, at + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.4);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start(at);
+    oscillator.stop(at + 0.42);
+  }
+  window.setTimeout(() => void context.close(), 800);
+}
+
+/** Tells the user a generation finished: a chime, and a system notification while the tab is hidden. */
+function useCompletionAlert() {
+  const {
+    preferences: { completionSound, completionNotification },
+  } = usePreferences();
+
+  return useCallback(
+    (title: string, body: string) => {
+      if (completionSound) {
+        try {
+          playChime();
+        } catch {
+          // Audio can be blocked until the page has had a user gesture.
+        }
+      }
+      if (
+        completionNotification &&
+        document.hidden &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        new Notification(title, { body, icon: "/icon.svg" });
+      }
+    },
+    [completionNotification, completionSound],
+  );
+}
+
+const ChatSessionErrorBoundary = catchError(function ChatSessionErrorFallback(
+  _props: { children?: ReactNode },
+  { retry }: ErrorInfo,
+) {
+  return (
+    <div className="flex w-full max-w-2xl flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+      <CircleAlertIcon className="size-6 text-destructive" />
+      <div>
+        <p className="font-medium">Couldn&apos;t load this chat</p>
+        <p className="text-sm text-muted-foreground">
+          Check your connection and try again.
+        </p>
+      </div>
+      <Button variant="outline" onClick={retry}>
+        <RefreshCcwIcon />
+        Try again
+      </Button>
+    </div>
+  );
+});
 
 function isFilePart(value: unknown): value is ChatFilePart {
   return (
@@ -183,15 +201,21 @@ function projectChatTransport(endpoint: string) {
 
 type ProjectChatSessionProps = {
   projectId: string;
-  initialMessages: Promise<ProjectChatMessage[]>;
+  initialChat: ProjectChatSnapshot;
 };
 
 /** The transport reports a rejected request with its raw response body as the message. */
 function parseChatError(error: Error): { message: string; code?: string } {
   try {
-    const body = JSON.parse(error.message) as { error?: unknown; code?: unknown };
+    const body = JSON.parse(error.message) as {
+      error?: unknown;
+      code?: unknown;
+    };
     if (typeof body.error === "string") {
-      return { message: body.error, code: typeof body.code === "string" ? body.code : undefined };
+      return {
+        message: body.error,
+        code: typeof body.code === "string" ? body.code : undefined,
+      };
     }
   } catch {
     // Not a JSON error body.
@@ -201,19 +225,23 @@ function parseChatError(error: Error): { message: string; code?: string } {
 
 function ProjectChatSession({
   projectId,
-  initialMessages: initialMessagesPromise,
+  initialChat,
 }: ProjectChatSessionProps) {
-  const initialMessages = use(initialMessagesPromise);
+  const initialActive = initialChat.run?.status === "RUNNING";
   const [editingMessage, setEditingMessage] = useState<EditingMessage | null>(
     null,
   );
-  const [failedRuns, setFailedRuns] = useState<FailedChatRun[]>([]);
-  const [run, setRun] = useState<ChatRun | null>(null);
+  const [failedRuns, setFailedRuns] = useState<FailedChatRun[]>(
+    initialChat.failedRuns,
+  );
+  const [run, setRun] = useState<ChatRun | null>(initialChat.run);
   const [settling, setSettling] = useState(false);
   const [selections, setSelections] = useState<ElementSelection[]>([]);
   const [focusComposer, setFocusComposer] = useState(true);
   const draftSelectionsRef = useRef<ElementSelection[]>([]);
-  const activeRunId = useRef<string | null>(null);
+  const activeRunId = useRef<string | null>(
+    initialActive ? (initialChat.run?.id ?? null) : null,
+  );
   const pendingStop = useRef<string | null>(null);
   const reconciliation = useRef<Promise<ChatRun | null> | null>(null);
   const reconciliationOrder = useRef({ requested: 0, applied: 0 });
@@ -254,9 +282,9 @@ function ProjectChatSession({
     resumeStream,
   } = useChat<ProjectChatMessage>({
     id: projectId,
-    messages: initialMessages,
+    messages: initialChat.messages ?? [],
     transport: connection.transport,
-    resume: true,
+    resume: initialActive,
     sendAutomaticallyWhen: ({ messages }) =>
       connection.continues() && answeredUserInput(messages),
     onData(part) {
@@ -281,7 +309,10 @@ function ProjectChatSession({
       const { message, code } = parseChatError(error);
       if (code === OUT_OF_CREDITS) {
         toast.error(message, {
-          action: { label: "Get credits", onClick: () => router.push("/dashboard/billing") },
+          action: {
+            label: "Get credits",
+            onClick: () => router.push("/plans"),
+          },
         });
       } else {
         toast.error(message);
@@ -350,12 +381,6 @@ function ProjectChatSession({
     },
     [client, connection, endpoint, projectId, requestStop, setMessages],
   );
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void reconcile(controller.signal).catch(() => {});
-    return () => controller.abort();
-  }, [reconcile]);
 
   useEffect(() => {
     if (streaming || (!settling && run?.status !== "RUNNING")) return;
@@ -596,9 +621,7 @@ function ProjectChatSession({
         )}
         {run?.canRetry && !busy && (
           <div className="mb-2 flex items-center justify-between gap-3 rounded-lg bg-muted/60 px-3 py-1.5 text-xs">
-            <span>
-              {run.error}
-            </span>
+            <span>{run.error}</span>
             <Button
               type="button"
               size="xs"
@@ -629,10 +652,6 @@ function ProjectChatSession({
           status={busy && !streaming ? "submitted" : status}
           onStop={() => void stopRun()}
           onSubmit={send}
-          accept={CHAT_ATTACHMENT_ACCEPT}
-          maxFiles={MAX_CHAT_ATTACHMENTS}
-          maxFileSize={MAX_CHAT_ATTACHMENT_SIZE}
-          maxTotalSize={MAX_CHAT_ATTACHMENTS_SIZE}
           defaultValue={editingMessage?.text ?? ""}
           initialFiles={editingMessage?.files}
           upload={upload}
@@ -645,7 +664,7 @@ function ProjectChatSession({
           <PromptInputQueue />
           <PromptInputSelections />
 
-          <PromptInputBody className="ring-1 ring-border focus-within:ring-2">
+          <PromptInputBody>
             <PromptInputAttachments />
 
             <PromptInputTools>
@@ -673,257 +692,10 @@ function ProjectChatSession({
   );
 }
 
-function ProjectChatSessionFallback() {
+export function ProjectConversation(props: ProjectChatSessionProps) {
   return (
-    <>
-      <div className="flex w-full max-w-2xl flex-1 flex-col gap-5 p-4 pt-8">
-        <Skeleton className="h-16 w-3/5 self-end rounded-2xl" />
-        <Skeleton className="h-24 w-4/5 rounded-2xl" />
-        <Skeleton className="h-12 w-2/5 self-end rounded-2xl" />
-      </div>
-      <div className="z-10 w-full max-w-2xl shrink-0 p-3 pt-0">
-        <Skeleton className="h-28 w-full rounded-xl" />
-      </div>
-    </>
-  );
-}
-
-export function ProjectChat(props: ProjectChatProps) {
-  return (
-    <WorkbenchStateProvider key={props.projectId}>
-      <ProjectWorkspace {...props} />
-    </WorkbenchStateProvider>
-  );
-}
-
-function ProjectWorkspace({
-  projectId,
-  projectTitle,
-  initialMessages,
-  user,
-}: ProjectChatProps) {
-  const router = useRouter();
-  const renameProject = useRenameProject();
-  const isSavingTitle = renameProject.isPending;
-  const cancelTitleSaveRef = useRef(false);
-  const titleRef = useRef(projectTitle);
-  const [titleDraft, setTitleDraft] = useState(projectTitle);
-  const [isSigningOut, setIsSigningOut] = useState(false);
-  const [versionsOpen, setVersionsOpen] = useState(false);
-
-  const saveTitle = async () => {
-    if (isSavingTitle) return;
-
-    const nextTitle = titleDraft.trim();
-    if (!nextTitle || nextTitle === titleRef.current) {
-      setTitleDraft(titleRef.current);
-      return;
-    }
-
-    try {
-      const project = await renameProject.mutateAsync({
-        id: projectId,
-        title: nextTitle,
-      });
-      titleRef.current = project.title;
-      setTitleDraft(project.title);
-      toast.success("Project renamed");
-    } catch (error) {
-      setTitleDraft(titleRef.current);
-      toast.error(
-        error instanceof Error ? error.message : "Failed to rename project",
-      );
-    }
-  };
-
-  const signOut = async () => {
-    if (isSigningOut) return;
-    setIsSigningOut(true);
-
-    try {
-      await authClient.signOut({
-        fetchOptions: {
-          onSuccess() {
-            router.replace("/");
-            router.refresh();
-          },
-          onError() {
-            toast.error("Failed to sign out");
-          },
-        },
-      });
-    } catch {
-      toast.error("Failed to sign out");
-    } finally {
-      setIsSigningOut(false);
-    }
-  };
-
-  const avatarFallback = user.name.charAt(0).toUpperCase() || "U";
-
-  return (
-    <main className="flex h-svh flex-col overflow-hidden bg-muted">
-      <header className="flex h-14 w-full items-center border-b bg-card px-4">
-        <Button
-          size="icon"
-          variant="ghost"
-          aria-label="Back to projects"
-          className="group/logo relative"
-          nativeButton={false}
-          render={<Link href="/dashboard/projects" prefetch={false} />}
-        >
-          <BloomLogo
-            animated
-            className="group-hover/logo:opacity-0 duration-150"
-          />
-
-          <ArrowDownLeftIcon className="opacity-0 group-hover/logo:opacity-100 transition-[transform,opacity] absolute group-hover/logo:rotate-45 duration-200" />
-        </Button>
-
-        <Separator
-          orientation="vertical"
-          className="mx-2 my-auto h-full max-h-2/5 rounded-full"
-        />
-
-        <div className="w-58 flex items-center justify-start">
-          <Input
-            value={titleDraft}
-            aria-label="Project name"
-            aria-busy={isSavingTitle}
-            maxLength={80}
-            disabled={isSavingTitle}
-            className="field-sizing-content w-fit max-w-56 border-none hover:cursor-pointer hover:bg-muted focus-within:hover:cursor-text focus-within:hover:bg-background"
-            onChange={(event) => setTitleDraft(event.target.value)}
-            onFocus={(event) => event.currentTarget.select()}
-            onBlur={() => {
-              if (cancelTitleSaveRef.current) {
-                cancelTitleSaveRef.current = false;
-                return;
-              }
-
-              void saveTitle();
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                cancelTitleSaveRef.current = true;
-                setTitleDraft(titleRef.current);
-                event.currentTarget.blur();
-              } else if (event.key === "Enter") {
-                event.preventDefault();
-                event.currentTarget.blur();
-              }
-            }}
-          />
-        </div>
-
-        <Separator
-          orientation="vertical"
-          className="mx-2 my-auto h-full max-h-2/5 rounded-full"
-        />
-
-        <Button
-          type="button"
-          variant="ghost"
-          onClick={() => setVersionsOpen(true)}
-        >
-          <HistoryIcon />
-          Versions
-        </Button>
-
-        <Separator
-          orientation="vertical"
-          className="mx-4 my-auto h-full max-h-2/5 rounded-full"
-        />
-
-        <WorkbenchViewSwitch />
-
-        <Separator
-          orientation="vertical"
-          className="mx-4 my-auto h-full max-h-2/5 rounded-full"
-        />
-
-        <PreviewAddressBar projectId={projectId} />
-
-        <div className="flex items-center gap-2 ml-auto">
-          <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="lg" variant="ghost" />}>
-              <Avatar className="size-7">
-                <AvatarImage src={user.image || undefined} alt={user.name} />
-                <AvatarFallback>{avatarFallback}</AvatarFallback>
-              </Avatar>
-              <ChevronDownIcon className="size-3.5 text-muted-foreground" />
-            </DropdownMenuTrigger>
-
-            <DropdownMenuContent align="end" sideOffset={6} className="w-64">
-              <DropdownMenuGroup>
-                <DropdownMenuLabel className="flex items-center gap-2 p-2">
-                  <Avatar className="size-9">
-                    <AvatarImage
-                      src={user.image || undefined}
-                      alt={user.name}
-                    />
-                    <AvatarFallback>{avatarFallback}</AvatarFallback>
-                  </Avatar>
-                  <span className="min-w-0">
-                    <span className="block truncate text-sm text-foreground">
-                      {user.name}
-                    </span>
-                    <span className="block truncate font-normal">
-                      {user.email}
-                    </span>
-                  </span>
-                </DropdownMenuLabel>
-
-                <DropdownMenuSeparator />
-
-                <DropdownMenuItem
-                  render={<Link href="/dashboard/projects" prefetch={false} />}
-                >
-                  <FolderKanbanIcon />
-                  Projects
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  render={<Link href="/dashboard/settings" prefetch={false} />}
-                >
-                  <SettingsIcon />
-                  Settings
-                </DropdownMenuItem>
-
-                <DropdownMenuSeparator />
-
-                <DropdownMenuItem
-                  variant="destructive"
-                  disabled={isSigningOut}
-                  onClick={() => void signOut()}
-                >
-                  <LogOutIcon />
-                  {isSigningOut ? "Signing out..." : "Sign out"}
-                </DropdownMenuItem>
-              </DropdownMenuGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </header>
-
-      <ProjectWorkbench
-        projectId={projectId}
-        chat={
-          <ChatSessionErrorBoundary>
-            <Suspense fallback={<ProjectChatSessionFallback />}>
-              <ProjectChatSession
-                projectId={projectId}
-                initialMessages={initialMessages}
-              />
-            </Suspense>
-          </ChatSessionErrorBoundary>
-        }
-      />
-
-      <ProjectVersions
-        projectId={projectId}
-        open={versionsOpen}
-        onOpenChange={setVersionsOpen}
-      />
-    </main>
+    <ChatSessionErrorBoundary>
+      <ProjectChatSession {...props} />
+    </ChatSessionErrorBoundary>
   );
 }

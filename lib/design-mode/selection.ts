@@ -27,21 +27,23 @@ function declarationOf(files: SourceFile[], name: string) {
   const pattern = new RegExp(
     `\\b(?:function|const|let|class)\\s+${escapeRegExp(name)}\\b`,
   );
-  const matches = files.flatMap((file) => {
+  let uiMatch: { file: SourceFile; line: number } | null = null;
+  for (const file of files) {
     const match = pattern.exec(file.content);
-    return match ? [{ file, line: lineOf(file.content, match.index) }] : [];
-  });
-  return (
-    matches.find(({ file }) => !file.path.includes("components/ui/")) ??
-    matches[0] ??
-    null
-  );
+    if (!match) continue;
+    const declaration = { file, line: lineOf(file.content, match.index) };
+    if (!file.path.includes("components/ui/")) return declaration;
+    uiMatch ??= declaration;
+  }
+  return uiMatch;
 }
 
 function textLine(lines: string[], selection: ElementSelection) {
   const text = selection.text.replace(/\s+/g, " ").trim();
-  const probes = [text.slice(0, 40), text.split(" ").slice(0, 4).join(" ")]
-    .filter((probe) => probe.length >= 4);
+  const probes = [
+    text.slice(0, 40),
+    text.split(" ").slice(0, 4).join(" "),
+  ].filter((probe) => probe.length >= 4);
   for (const probe of probes) {
     const index = lines.findIndex((line) => line.includes(probe));
     if (index !== -1) return { line: index + 1, by: "text" };
@@ -66,12 +68,15 @@ function classLine(lines: string[], selection: ElementSelection) {
 function elementLine(file: SourceFile, selection: ElementSelection) {
   const lines = file.content.split("\n");
   return selection.text.length > 80
-    ? classLine(lines, selection) ?? textLine(lines, selection)
-    : textLine(lines, selection) ?? classLine(lines, selection);
+    ? (classLine(lines, selection) ?? textLine(lines, selection))
+    : (textLine(lines, selection) ?? classLine(lines, selection));
 }
 
 /** The component file that renders a selection and the line of the element inside it. */
-export function locateElement(selection: ElementSelection, files: SourceFile[]) {
+export function locateElement(
+  selection: ElementSelection,
+  files: SourceFile[],
+) {
   const sources = files.filter((file) => /\.[jt]sx$/.test(file.path));
   const owners = selection.components.flatMap((name) => {
     const declaration = declarationOf(sources, name);
@@ -104,7 +109,9 @@ export function describeSelections(
       owners.length > 0
         ? `   component chain: ${owners.map(({ name, file, line }) => `${name} (${file.path}:${line})`).join(" < ")}`
         : null,
-      selection.text ? `   text: ${JSON.stringify(selection.text.slice(0, 200))}` : null,
+      selection.text
+        ? `   text: ${JSON.stringify(selection.text.slice(0, 200))}`
+        : null,
       `   selector: ${selection.selector}`,
       `   html: ${selection.html}`,
     ]
