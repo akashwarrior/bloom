@@ -282,11 +282,7 @@ export async function getRevisionBeforeMessage(
 }
 
 export async function getCurrentProjectRevisionId(projectId: string) {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId },
-    select: { currentRevisionId: true },
-  });
-  return project?.currentRevisionId ?? null;
+  return (await resolveRevisionId(projectId)) ?? null;
 }
 
 /** The requested revision, or the project's current one. Undefined when the project does not exist. */

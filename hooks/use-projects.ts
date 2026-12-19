@@ -11,7 +11,7 @@ import {
   type InfiniteData,
 } from "@tanstack/react-query";
 import { OUT_OF_CREDITS } from "@/lib/billing";
-import { ensureResponseOk, readJsonResponse } from "@/lib/http";
+import { ensureResponseOk, HttpError, jsonRequest, readJsonResponse } from "@/lib/http";
 import {
   PROJECTS_QUERY_KEY,
   projectsListQueryKey,
@@ -53,9 +53,7 @@ export function useProjects({
     placeholderData: keepPreviousData,
     retry: (failureCount, error) =>
       failureCount < 2 &&
-      (!("status" in error) ||
-        typeof error.status !== "number" ||
-        error.status >= 500),
+      (!(error instanceof HttpError) || error.status >= 500),
   });
 
   const projects = useMemo(
@@ -92,67 +90,50 @@ export function useStartProject() {
     const text = brief.trim();
     const hasPrompt = Boolean(text || files.length > 0);
     setStarting(true);
-    let createdId: string | null = null;
+    let emptyProject: string | undefined;
     try {
-      const createResponse = await fetch("/api/projects", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(title ? { title } : {}),
-          ...(hasPrompt ? { requireCredits: true } : {}),
-        }),
-      });
       const created = await readJsonResponse<ProjectListItem>(
-        createResponse,
+        await fetch(
+          "/api/projects",
+          jsonRequest("POST", { title: title || undefined, requireCredits: hasPrompt }),
+        ),
         "Could not create the project",
       );
-      createdId = created.id;
-
+      const path = `/projects/${encodeURIComponent(created.id)}`;
       if (hasPrompt) {
+        emptyProject = path;
         const attached =
           files.length > 0 ? await uploadProjectAssets(created.id, files) : [];
         const parts = [
           ...attached,
           ...(text ? [{ type: "text" as const, text }] : []),
         ];
+        // If the response is lost, the server may already be building the project.
+        emptyProject = undefined;
         const chatResponse = await fetch(
-          `/api/projects/${encodeURIComponent(created.id)}/chat`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              requestId: crypto.randomUUID(),
-              background: true,
-              submission: {
-                trigger: "submit-message",
-                message: {
-                  id: crypto.randomUUID(),
-                  role: "user",
-                  parts,
-                },
-              },
-            }),
-          },
+          `/api${path}/chat`,
+          jsonRequest("POST", {
+            requestId: crypto.randomUUID(),
+            background: true,
+            submission: {
+              trigger: "submit-message",
+              message: { id: crypto.randomUUID(), role: "user", parts },
+            },
+          }),
         );
+        if ([400, 402, 409].includes(chatResponse.status)) emptyProject = path;
         await ensureResponseOk(chatResponse, "Could not start the build");
       }
 
-      void queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY });
-      router.push("/projects/" + encodeURIComponent(created.id));
+      router.push(path);
     } catch (error) {
-      if (createdId) {
-        void fetch(`/api/projects/${encodeURIComponent(createdId)}`, {
-          method: "DELETE",
-        }).catch(() => {});
+      if (emptyProject) {
+        await fetch(`/api${emptyProject}`, { method: "DELETE" }).catch(() => {});
       }
       setStarting(false);
       const message =
         error instanceof Error ? error.message : "Could not create the project";
-      const code =
-        error && typeof error === "object" && "code" in error
-          ? (error as { code?: unknown }).code
-          : undefined;
-      if (code === OUT_OF_CREDITS) {
+      if (error instanceof HttpError && error.details?.code === OUT_OF_CREDITS) {
         toast.error(message, {
           action: {
             label: "Get credits",
@@ -163,6 +144,8 @@ export function useStartProject() {
         toast.error(message);
       }
       throw error;
+    } finally {
+      void queryClient.invalidateQueries({ queryKey: PROJECTS_QUERY_KEY });
     }
   }
 
@@ -174,11 +157,10 @@ async function patchProject(
   changes: { title: string } | { starred: boolean },
   fallback: string,
 ) {
-  const response = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(changes),
-  });
+  const response = await fetch(
+    `/api/projects/${encodeURIComponent(id)}`,
+    jsonRequest("PATCH", changes),
+  );
   return readJsonResponse<ProjectListItem>(response, fallback);
 }
 
