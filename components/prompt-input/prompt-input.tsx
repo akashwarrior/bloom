@@ -223,7 +223,6 @@ type PromptInputContextValue = {
   busy: boolean;
   disabled: boolean;
   maxLength?: number;
-  maxFiles?: number;
   pasteLimit: number | false;
   files: PromptFile[];
   selections: ElementSelection[];
@@ -508,13 +507,16 @@ function PromptInput({
   const ready = files.files.filter((file) => file.state === "done");
   const over = maxLength !== undefined && text.length > maxLength;
   const empty = !text.trim() && ready.length === 0;
-  const blockedReason = over
-    ? `Your message is over ${maxLength!.toLocaleString()} characters`
-    : uploading
-      ? "Waiting for files to finish uploading"
-      : failed
-        ? "Retry or remove the files that didn’t upload"
-        : null;
+  // Restoring a failed message may merge its attachments with a new draft.
+  const total = ready.reduce((sum, file) => sum + file.size, 0);
+  let blockedReason: string | null = null;
+  if (over) blockedReason = `Your message is over ${maxLength.toLocaleString()} characters`;
+  else if (uploading) blockedReason = "Waiting for files to finish uploading";
+  else if (failed) blockedReason = "Retry or remove the files that didn’t upload";
+  else if (ready.length > maxFiles) blockedReason = `You can attach up to ${maxFiles} files`;
+  else if (total > maxTotalSize) {
+    blockedReason = `Attachments must total ${formatBytes(maxTotalSize)} or less`;
+  }
 
   const canSubmit = !disabled && !empty && !blockedReason;
 
@@ -599,7 +601,6 @@ function PromptInput({
     busy,
     disabled,
     maxLength,
-    maxFiles,
     pasteLimit,
     files: files.files,
     selections,

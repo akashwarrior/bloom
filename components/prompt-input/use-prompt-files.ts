@@ -88,7 +88,7 @@ function usePromptFiles({
   onReject,
   onDiscard,
 }: PromptFileOptions) {
-  const [files, setFiles] = useState<PromptFile[]>(() =>
+  const [files, renderFiles] = useState<PromptFile[]>(() =>
     (initialFiles ?? []).map(initialFile),
   );
   const filesRef = useRef(files);
@@ -99,9 +99,11 @@ function usePromptFiles({
     options.current = { upload, onReject, onDiscard };
   }, [upload, onReject, onDiscard]);
 
-  useEffect(() => {
-    filesRef.current = files;
-  }, [files]);
+  // Upload callbacks and composer actions can run before React's next render.
+  const setFiles = useCallback((next: PromptFile[]) => {
+    filesRef.current = next;
+    renderFiles(next);
+  }, []);
 
   const discard = useCallback((entries: PromptFile[]) => {
     for (const entry of entries) {
@@ -123,12 +125,12 @@ function usePromptFiles({
   }, [discard]);
 
   const patch = useCallback((id: string, change: Partial<PromptFile>) => {
-    setFiles((current) =>
-      current.map((entry) =>
+    setFiles(
+      filesRef.current.map((entry) =>
         entry.id === id ? { ...entry, ...change } : entry,
       ),
     );
-  }, []);
+  }, [setFiles]);
 
   const start = useCallback(
     (entry: PromptFile) => {
@@ -171,12 +173,12 @@ function usePromptFiles({
     (incoming: File[], extra: { pasted?: string } = {}) => {
       const accepted: PromptFile[] = [];
       const rejected: PromptFile[] = [];
-      let room =
-        maxFiles - filesRef.current.filter((f) => f.state !== "error").length;
-      let total = filesRef.current.reduce(
-        (sum, entry) => (entry.state === "error" ? sum : sum + entry.size),
-        0,
+      // Failed uploads keep their slot until they are removed or retried.
+      const reserved = filesRef.current.filter(
+        (entry) => entry.state !== "error" || entry.retryable,
       );
+      let room = maxFiles - reserved.length;
+      let total = reserved.reduce((sum, entry) => sum + entry.size, 0);
       for (const file of incoming) {
         const base = {
           id: nextId(),
@@ -186,7 +188,8 @@ function usePromptFiles({
           type: file.type,
         };
         let reason: string | null = null;
-        if (!matchesAccept(file, accept))
+        if (!file.size) reason = "This file is empty";
+        else if (!matchesAccept(file, accept))
           reason = "This file type isn’t supported";
         else if (maxFileSize !== undefined && file.size > maxFileSize) {
           reason = `Larger than ${formatBytes(maxFileSize)}`;
@@ -221,24 +224,20 @@ function usePromptFiles({
               : undefined,
         });
       }
-      const next = [...filesRef.current, ...accepted, ...rejected];
-      filesRef.current = next;
-      setFiles(next);
+      setFiles([...filesRef.current, ...accepted, ...rejected]);
       for (const entry of accepted) start(entry);
       return { accepted, rejected };
     },
-    [accept, maxFiles, maxFileSize, maxTotalSize, start],
+    [accept, maxFiles, maxFileSize, maxTotalSize, setFiles, start],
   );
 
   const remove = useCallback(
     (id: string) => {
       const entry = filesRef.current.find((f) => f.id === id);
       if (entry) discard([entry]);
-      const next = filesRef.current.filter((f) => f.id !== id);
-      filesRef.current = next;
-      setFiles(next);
+      setFiles(filesRef.current.filter((f) => f.id !== id));
     },
-    [discard],
+    [discard, setFiles],
   );
 
   const retry = useCallback(
@@ -266,16 +265,14 @@ function usePromptFiles({
       }
     }
     controllers.current.clear();
-    filesRef.current = [];
     setFiles([]);
     return sent;
-  }, []);
+  }, [setFiles]);
 
-  const restore = useCallback((entries: PromptFile[]) => {
-    const next = [...entries, ...filesRef.current];
-    filesRef.current = next;
-    setFiles(next);
-  }, []);
+  const restore = useCallback(
+    (entries: PromptFile[]) => setFiles([...entries, ...filesRef.current]),
+    [setFiles],
+  );
 
   const release = useCallback((entries: PromptFile[]) => {
     for (const entry of entries) {
