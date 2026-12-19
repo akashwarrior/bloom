@@ -1,3 +1,26 @@
+export class HttpError extends Error {
+  readonly status: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.status = status;
+    this.details = details;
+  }
+}
+
+export function jsonRequest(method: "POST" | "PATCH", body: unknown): RequestInit {
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
 export async function ensureResponseOk(response: Response, fallback: string) {
   if (response.ok) return;
 
@@ -9,12 +32,8 @@ export async function ensureResponseOk(response: Response, fallback: string) {
     typeof body?.error === "string" && body.error.trim()
       ? body.error
       : fallback;
-  const code = typeof body?.code === "string" ? body.code : undefined;
-
-  throw Object.assign(new Error(message), {
-    status: response.status,
-    ...(code && { code }),
-  });
+  const details = typeof body?.code === "string" ? { code: body.code } : undefined;
+  throw new HttpError(response.status, message, details);
 }
 
 export async function readJsonResponse<T>(

@@ -8,7 +8,7 @@ import {
   type BillingSummary,
   type PaidPlan,
 } from "@/lib/billing";
-import { readJsonResponse } from "@/lib/http";
+import { jsonRequest, readJsonResponse } from "@/lib/http";
 
 export function useBilling() {
   return useQuery({
@@ -40,30 +40,25 @@ function useBillingMutation<Input>(
   });
 }
 
-const json = (method: string, body?: unknown) => ({
-  method,
-  headers: { "Content-Type": "application/json" },
-  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-});
-
 export function useSubscribe() {
   return useBillingMutation(
     ({ plan }: { plan: PaidPlan; label: string }) =>
-      fetch("/api/billing/subscription", json("POST", { plan })),
+      fetch("/api/billing/subscription", jsonRequest("POST", { plan })),
     ({ label }) => label,
   );
 }
 
 export function useCancelSubscription() {
   return useBillingMutation(
-    () => fetch("/api/billing/subscription", json("DELETE")),
+    () => fetch("/api/billing/subscription", { method: "DELETE" }),
     () => "Your plan will end at the close of this billing period",
   );
 }
 
 export function useBuyCredits() {
   return useBillingMutation(
-    (amount: number) => fetch("/api/billing/credits", json("POST", { amount })),
+    (amount: number) =>
+      fetch("/api/billing/credits", jsonRequest("POST", { amount })),
     (amount) =>
       `Purchase complete. ${amount} credits were added to your account.`,
   );

@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { jsonRequest } from "@/lib/http";
 import type { ElementSelection } from "@/ai/message/metadata";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
@@ -463,16 +464,15 @@ function Inspector({
     if (!dirty || applying || !pick.revisionId) return;
     setApplying(true);
     try {
-      const response = await fetch(`/api/projects/${s.projectId}/design-edit`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      const response = await fetch(
+        `/api/projects/${s.projectId}/design-edit`,
+        jsonRequest("POST", {
           selection,
           revisionId: pick.revisionId,
           edits,
           ...(textChanged ? { text: { from: selection.text, to: text } } : {}),
         }),
-      });
+      );
       const result = (await response.json().catch(() => ({}))) as {
         error?: string;
         fallback?: boolean;

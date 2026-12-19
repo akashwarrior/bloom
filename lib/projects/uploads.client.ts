@@ -2,6 +2,7 @@
 
 import { z } from "zod";
 
+import { ensureResponseOk, jsonRequest } from "@/lib/http";
 import { getAssetIdFromUrl, type ChatFilePart } from "@/lib/assets";
 
 const preparedUploadSchema = z.object({
@@ -111,9 +112,7 @@ export async function uploadProjectAssets(
   { signal, onProgress }: UploadProjectAssetsOptions = {},
 ): Promise<ChatFilePart[]> {
   const createResponse = await fetch(`/api/projects/${projectId}/assets`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+    ...jsonRequest("POST", {
       files: files.map((file) => ({
         filename: file.name,
         mediaType: file.type,
@@ -123,9 +122,7 @@ export async function uploadProjectAssets(
     signal,
   });
 
-  if (!createResponse.ok) {
-    throw new Error("Failed to prepare attachments");
-  }
+  await ensureResponseOk(createResponse, "Failed to prepare attachments");
 
   const prepared = preparedUploadSchema.safeParse(
     await createResponse.json().catch(() => undefined),
@@ -163,20 +160,15 @@ export async function uploadProjectAssets(
       ),
     );
 
-    if (uploadResults.some((result) => result.status === "rejected")) {
-      throw new Error("Failed to upload attachments");
-    }
+    const failed = uploadResults.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
 
     const finalizeResponse = await fetch(`/api/projects/${projectId}/assets`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ assetIds }),
+      ...jsonRequest("PATCH", { assetIds }),
       signal,
     });
 
-    if (!finalizeResponse.ok) {
-      throw new Error("Failed to finalize attachments");
-    }
+    await ensureResponseOk(finalizeResponse, "Failed to finalize attachments");
 
     const finalized = finalizedUploadSchema.safeParse(
       await finalizeResponse.json().catch(() => undefined),

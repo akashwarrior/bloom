@@ -4,21 +4,9 @@ import type { NextRequest } from "next/server";
 import type { z } from "zod";
 
 import { auth } from "@/lib/auth";
+import { HttpError } from "@/lib/http";
 
-export class HttpError extends Error {
-  readonly status: number;
-  readonly details?: Record<string, unknown>;
-
-  constructor(
-    status: number,
-    message: string,
-    details?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.status = status;
-    this.details = details;
-  }
-}
+export { HttpError };
 
 export function errorResponse(
   status: number,
