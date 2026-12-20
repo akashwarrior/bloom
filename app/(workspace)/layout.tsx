@@ -5,6 +5,7 @@ import {
   HydrationBoundary,
   QueryClient,
 } from "@tanstack/react-query";
+import { QueryProvider } from "@/components/providers/query-provider";
 import { PreferencesProvider } from "@/components/providers/preferences-provider";
 import { WorkspaceUserProvider } from "@/components/workspace/workspace-user";
 import { getServerSession } from "@/lib/auth";
@@ -28,12 +29,14 @@ export default async function WorkspaceLayout({
   queryClient.setQueryData(BILLING_QUERY_KEY, billing);
 
   return (
-    <HydrationBoundary state={dehydrate(queryClient)}>
-      <PreferencesProvider initial={preferences}>
-        <WorkspaceUserProvider user={{ id, name, email, emailVerified }}>
-          {children}
-        </WorkspaceUserProvider>
-      </PreferencesProvider>
-    </HydrationBoundary>
+    <QueryProvider key={id}>
+      <HydrationBoundary state={dehydrate(queryClient)}>
+        <PreferencesProvider initial={preferences}>
+          <WorkspaceUserProvider user={{ id, name, email, emailVerified }}>
+            {children}
+          </WorkspaceUserProvider>
+        </PreferencesProvider>
+      </HydrationBoundary>
+    </QueryProvider>
   );
 }

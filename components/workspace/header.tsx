@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
@@ -15,7 +14,6 @@ import {
   Palette,
   Settings2,
 } from "lucide-react";
-import { toast } from "sonner";
 import { Bud, HomeLink } from "@/components/brand";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -36,9 +34,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { useBilling } from "@/hooks/use-billing";
-import { authClient } from "@/lib/auth-client";
 import { GENERATION_COST, PLANS } from "@/lib/billing";
-import { initial, useWorkspaceUser } from "./workspace-user";
+import { initial, useLogout, useWorkspaceUser } from "./workspace-user";
 
 type CustomizeMenu = {
   open: boolean;
@@ -144,25 +141,15 @@ function Credits() {
 
 function Profile({ customize }: { customize?: CustomizeMenu }) {
   const user = useWorkspaceUser();
-  const router = useRouter();
+  const logout = useLogout();
   const trigger = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false);
-
-  async function logout() {
-    try {
-      const { error } = await authClient.signOut();
-      if (error) throw new Error();
-      router.replace("/login");
-      router.refresh();
-    } catch {
-      toast.error("Couldn’t log out. Try again.");
-    }
-  }
 
   return (
     <>
       <DropdownMenu open={menu} onOpenChange={setMenu}>
         <DropdownMenuTrigger
+          aria-label="Account menu"
           ref={trigger}
           render={
             <Button variant="ghost" className="size-11 p-0 md:size-auto" />

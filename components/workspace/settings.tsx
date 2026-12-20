@@ -24,7 +24,7 @@ import { PLANS } from "@/lib/billing";
 import type { UserPreferences } from "@/lib/preferences";
 import { WorkspaceHeader } from "./header";
 import { periodText } from "./plans";
-import { initial, useWorkspaceUser } from "./workspace-user";
+import { initial, useLogout, useWorkspaceUser } from "./workspace-user";
 
 type ToggleKey = Exclude<
   keyof UserPreferences,
@@ -96,6 +96,7 @@ export function SettingsScreen() {
 function Identity() {
   const user = useWorkspaceUser();
   const router = useRouter();
+  const logout = useLogout();
   const [draft, setDraft] = useState(user.name);
   const [busy, setBusy] = useState(false);
   const name = draft.trim();
@@ -113,19 +114,6 @@ function Identity() {
         error instanceof Error ? error.message : "Could not update profile",
       );
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function logout() {
-    setBusy(true);
-    try {
-      const { error } = await authClient.signOut();
-      if (error) throw new Error(error.message || "Could not log out");
-      router.replace("/login");
-      router.refresh();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not log out");
       setBusy(false);
     }
   }
@@ -190,7 +178,10 @@ function Identity() {
           variant="link"
           size="sm"
           className="px-0 text-muted-foreground"
-          onClick={logout}
+          onClick={() => {
+            setBusy(true);
+            void logout().finally(() => setBusy(false));
+          }}
           disabled={busy}
         >
           <LogOut /> Log out

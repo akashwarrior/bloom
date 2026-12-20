@@ -1,6 +1,9 @@
 "use client";
 
 import { createContext, useContext, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
+import { toast } from "sonner";
+import { authClient } from "@/lib/auth-client";
 
 type WorkspaceUser = {
   id: string;
@@ -32,4 +35,18 @@ export function useWorkspaceUser() {
 
 export function initial(name: string) {
   return name.trim().slice(0, 1).toUpperCase() || "U";
+}
+
+export function useLogout() {
+  const router = useRouter();
+  return async () => {
+    try {
+      const { error } = await authClient.signOut();
+      if (error) throw new Error(error.message || "Could not log out");
+      router.replace("/login");
+      router.refresh();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not log out");
+    }
+  };
 }

@@ -15,7 +15,6 @@ import { TopBar } from "./top-bar";
 type EditorProps = {
   projectId: string;
   title: string;
-  initial: string;
   initialChat: ProjectChatSnapshot;
 };
 
@@ -27,11 +26,11 @@ export function Editor(props: EditorProps) {
   );
 }
 
-function Studio({ projectId, initial, initialChat }: EditorProps) {
+function Studio({ projectId, initialChat }: EditorProps) {
   const s = useEditor();
   return (
     <main className="flex h-svh flex-col overflow-hidden bg-background">
-      <TopBar initial={initial} />
+      <TopBar />
       <div className="flex min-h-0 flex-1">
         <aside
           className={cn(

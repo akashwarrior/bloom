@@ -3,7 +3,6 @@ import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { QueryProvider } from "@/components/providers/query-provider";
 
 const geist = Geist({
   variable: "--font-geist",
@@ -36,10 +35,8 @@ export default function RootLayout({
       className={`${geist.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col">
-        <QueryProvider>
-          <TooltipProvider>{children}</TooltipProvider>
-          <Toaster position="bottom-center" />
-        </QueryProvider>
+        <TooltipProvider>{children}</TooltipProvider>
+        <Toaster position="bottom-center" />
       </body>
     </html>
   );

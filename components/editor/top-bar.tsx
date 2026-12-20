@@ -43,6 +43,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { initial, useWorkspaceUser } from "@/components/workspace/workspace-user";
 import { useBilling } from "@/hooks/use-billing";
 import { useRenameProject } from "@/hooks/use-projects";
 import { cn } from "@/lib/utils";
@@ -85,7 +86,8 @@ export function Tool({
   );
 }
 
-export function TopBar({ initial }: { initial: string }) {
+export function TopBar() {
+  const user = useWorkspaceUser();
   const s = useEditor();
   return (
     <header className="flex shrink-0 flex-wrap items-center gap-x-4 px-3 pt-2 md:h-14 md:flex-nowrap md:gap-x-6 md:px-4.5 md:pt-0 lg:gap-x-9">
@@ -109,7 +111,7 @@ export function TopBar({ initial }: { initial: string }) {
           <Link href="/settings" aria-label="Settings" className="rounded-full">
             <Avatar className="size-8.5 after:hidden">
               <AvatarFallback className="bg-accent text-sm font-semibold text-accent-foreground hover:bg-primary/15">
-                {initial}
+                {initial(user.name)}
               </AvatarFallback>
             </Avatar>
           </Link>
