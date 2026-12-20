@@ -5,12 +5,11 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
-import { readJsonResponse } from "@/lib/http";
+import { preferenceUpdater } from "@/lib/preferences.client";
 import {
   DEFAULT_PREFERENCES,
   type PreferencesPatch,
@@ -35,10 +34,7 @@ export function PreferencesProvider({
   children: ReactNode;
 }) {
   const [preferences, setPreferences] = useState<UserPreferences>(initial);
-  const currentRef = useRef(preferences);
-  useEffect(() => {
-    currentRef.current = preferences;
-  }, [preferences]);
+  const [save] = useState(() => preferenceUpdater(initial, setPreferences));
 
   useEffect(() => {
     document.documentElement.toggleAttribute(
@@ -49,32 +45,15 @@ export function PreferencesProvider({
   }, [preferences.reduceMotion]);
 
   const updatePreferences = useCallback(async (patch: PreferencesPatch) => {
-    const previous = currentRef.current;
-    const optimistic = { ...previous, ...patch };
-    currentRef.current = optimistic;
-    setPreferences(optimistic);
     try {
-      const response = await fetch("/api/preferences", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      const saved = await readJsonResponse<UserPreferences>(
-        response,
-        "Couldn’t save preferences",
-      );
-      currentRef.current = saved;
-      setPreferences(saved);
-      return saved;
+      return await save(patch);
     } catch (error) {
-      currentRef.current = previous;
-      setPreferences(previous);
       toast.error(
         error instanceof Error ? error.message : "Couldn’t save preferences",
       );
       throw error;
     }
-  }, []);
+  }, [save]);
 
   return (
     <PreferencesContext.Provider value={{ preferences, updatePreferences }}>
