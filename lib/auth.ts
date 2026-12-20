@@ -7,8 +7,10 @@ import { headers } from "next/headers";
 import { cache } from "react";
 import prisma from "@/lib/prisma";
 
-const googleClientId = process.env.GOOGLE_CLIENT_ID as string;
-const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET as string;
+const clientId = process.env.GOOGLE_CLIENT_ID;
+const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+const google = clientId && clientSecret ? { clientId, clientSecret } : null;
+export const googleSignInEnabled = Boolean(google);
 
 export const auth = betterAuth({
   secret: process.env.BETTER_AUTH_SECRET,
@@ -22,12 +24,7 @@ export const auth = betterAuth({
     enabled: true,
   },
 
-  socialProviders: {
-    google: {
-      clientId: googleClientId,
-      clientSecret: googleClientSecret,
-    },
-  },
+  socialProviders: google ? { google } : {},
 
   session: {
     cookieCache: {

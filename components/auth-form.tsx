@@ -26,7 +26,9 @@ import { authClient } from "@/lib/auth-client";
 
 const callbackURL = "/home";
 
-export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
+type AuthProps = { mode: "login" | "signup"; googleEnabled: boolean };
+
+export function AuthScreen({ mode, googleEnabled }: AuthProps) {
   const login = mode === "login";
   return (
     <main className="flex min-h-svh flex-col md:grid md:grid-cols-2 md:gap-4 md:p-4">
@@ -53,7 +55,7 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
               </p>
             </div>
           </ViewTransition>
-          <AccountForm login={login} />
+          <AccountForm mode={mode} googleEnabled={googleEnabled} />
         </section>
       </div>
       <aside
@@ -91,7 +93,8 @@ export function AuthScreen({ mode }: { mode: "login" | "signup" }) {
   );
 }
 
-function AccountForm({ login }: { login: boolean }) {
+function AccountForm({ mode, googleEnabled }: AuthProps) {
+  const login = mode === "login";
   const router = useRouter();
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState<"google" | "email" | null>(null);
@@ -151,30 +154,34 @@ function AccountForm({ login }: { login: boolean }) {
       onChange={() => setError("")}
       className="mt-6 flex flex-col gap-3.5 md:mt-8 md:gap-4"
     >
-      <ViewTransition name="social-button-google" share="morph">
-        <Button
-          type="button"
-          variant="outline"
-          size="xl"
-          className="shadow-xs"
-          disabled={!!busy}
-          onClick={google}
-        >
-          {busy === "google" ? (
-            <LoaderCircle className="size-4.5 motion-safe:animate-spin" />
-          ) : (
-            <Image
-              src="/art/google.svg"
-              alt=""
-              width={18}
-              height={18}
-              unoptimized
-            />
-          )}
-          {busy === "google" ? "Connecting to Google…" : "Continue with Google"}
-        </Button>
-      </ViewTransition>
-      <FieldSeparator className="my-0 text-sm">or</FieldSeparator>
+      {googleEnabled && (
+        <>
+          <ViewTransition name="social-button-google" share="morph">
+            <Button
+              type="button"
+              variant="outline"
+              size="xl"
+              className="shadow-xs"
+              disabled={!!busy}
+              onClick={google}
+            >
+              {busy === "google" ? (
+                <LoaderCircle className="size-4.5 motion-safe:animate-spin" />
+              ) : (
+                <Image
+                  src="/art/google.svg"
+                  alt=""
+                  width={18}
+                  height={18}
+                  unoptimized
+                />
+              )}
+              {busy === "google" ? "Connecting to Google…" : "Continue with Google"}
+            </Button>
+          </ViewTransition>
+          <FieldSeparator className="my-0 text-sm">or</FieldSeparator>
+        </>
+      )}
       {!login && (
         <ViewTransition name="field-name" share="morph">
           <Field className="gap-2">
