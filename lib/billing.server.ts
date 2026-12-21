@@ -11,7 +11,7 @@ import {
   type BillingSummary,
   type PaidPlan,
 } from "@/lib/billing";
-import { HttpError } from "@/lib/http.server";
+import { HttpError } from "@/lib/http";
 import prisma from "@/lib/prisma";
 
 type Tx = Prisma.TransactionClient;
@@ -227,9 +227,9 @@ export async function chargeGeneration(
     where: { userId, credits: { gte: GENERATION_COST } },
     data: { credits: { decrement: GENERATION_COST } },
   });
-  if (charged.count) {
-    await tx.creditTransaction.create({
-      data: { userId, kind: "GENERATION", amount: -GENERATION_COST, chatRunId },
-    });
-  }
+  // Another project may have consumed the last credit while this run was in flight.
+  if (!charged.count) throw new OutOfCreditsError();
+  await tx.creditTransaction.create({
+    data: { userId, kind: "GENERATION", amount: -GENERATION_COST, chatRunId },
+  });
 }
