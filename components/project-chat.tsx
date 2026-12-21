@@ -31,7 +31,7 @@ import { usePreferences } from "@/components/providers/preferences-provider";
 import { Button } from "@/components/ui/button";
 import { refreshProject } from "@/lib/projects/query";
 import { BILLING_QUERY_KEY, OUT_OF_CREDITS } from "@/lib/billing";
-import { ensureResponseOk } from "@/lib/http";
+import { ensureResponseOk, jsonRequest, readJsonResponse } from "@/lib/http";
 import type { ChatFilePart } from "@/lib/assets";
 import {
   discardProjectAsset,
@@ -108,7 +108,11 @@ function useCompletionAlert() {
         "Notification" in window &&
         Notification.permission === "granted"
       ) {
-        new Notification(title, { body, icon: "/icon.svg" });
+        try {
+          new Notification(title, { body, icon: "/icon.svg" });
+        } catch {
+          // Some browsers only support notifications through a service worker.
+        }
       }
     },
     [completionNotification, completionSound],
@@ -256,11 +260,10 @@ function ProjectChatSession({
   const requestStop = useCallback(
     async (runId: string) => {
       try {
-        const response = await fetch(`${endpoint}/stop`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ runId }),
-        });
+        const response = await fetch(
+          `${endpoint}/stop`,
+          jsonRequest("POST", { runId }),
+        );
         if (response.status === 409) return;
         await ensureResponseOk(response, "Failed to stop run");
       } catch (error) {
@@ -308,6 +311,7 @@ function ProjectChatSession({
       if (sent) sent.error = error;
       const { message, code } = parseChatError(error);
       if (code === OUT_OF_CREDITS) {
+        void client.invalidateQueries({ queryKey: BILLING_QUERY_KEY });
         toast.error(message, {
           action: {
             label: "Get credits",
@@ -318,11 +322,7 @@ function ProjectChatSession({
         toast.error(message);
       }
     },
-    onFinish({ isAbort, isDisconnect, isError }) {
-      if (!isAbort && !isDisconnect && !isError) {
-        alertCompletion("Bloom finished", "Your project is ready to preview.");
-        void client.invalidateQueries({ queryKey: BILLING_QUERY_KEY });
-      }
+    onFinish() {
       setSettling(true);
       reconciliation.current = reconcile()
         .then((result) => {
@@ -354,9 +354,10 @@ function ProjectChatSession({
       const order = reconciliationOrder.current;
       const sequence = ++order.requested;
       const currentReceipt = connection.receipt();
-      const response = await fetch(endpoint, { cache: "no-store", signal });
-      await ensureResponseOk(response, "Failed to check chat status");
-      const result = (await response.json()) as ProjectChatSnapshot;
+      const result = await readJsonResponse<ProjectChatSnapshot>(
+        await fetch(endpoint, { cache: "no-store", signal }),
+        "Failed to check chat status",
+      );
       if (
         signal?.aborted ||
         sequence < order.applied ||
@@ -365,6 +366,19 @@ function ProjectChatSession({
         return null;
       order.applied = sequence;
       connection.accept(result.run?.requestId);
+      if (
+        result.run?.id === activeRunId.current &&
+        result.run.status !== "RUNNING"
+      ) {
+        void client.invalidateQueries({ queryKey: BILLING_QUERY_KEY });
+        const waiting = result.messages?.at(-1)?.parts.some(
+          (part) =>
+            part.type === "tool-requestUserInput" && part.state === "input-available",
+        );
+        if (result.run.status === "COMMITTED" && !waiting) {
+          alertCompletion("Bloom finished", "Your project is ready to preview.");
+        }
+      }
       setRun(result.run);
       setFailedRuns(result.failedRuns);
       activeRunId.current =
@@ -379,7 +393,15 @@ function ProjectChatSession({
       }
       return result.run;
     },
-    [client, connection, endpoint, projectId, requestStop, setMessages],
+    [
+      alertCompletion,
+      client,
+      connection,
+      endpoint,
+      projectId,
+      requestStop,
+      setMessages,
+    ],
   );
 
   useEffect(() => {
@@ -481,7 +503,7 @@ function ProjectChatSession({
   const deleteMessage = useCallback(
     async (messageId: string) => {
       const response = await fetch(
-        `/api/projects/${projectId}/chat/messages/${messageId}`,
+        `/api/projects/${projectId}/chat/messages/${encodeURIComponent(messageId)}`,
         { method: "DELETE" },
       );
 

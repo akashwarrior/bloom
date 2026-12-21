@@ -6,6 +6,7 @@ import type { MessageBoundary } from "@/ai/context/checkpoint";
 import type { FilePart, ModelMessage, TextPart } from "@/ai/model/messages";
 import { validateUserInputResponse } from "@/ai/tools/request-user-input";
 import type { RequestTraceLogger } from "@/ai/trace-logger.server";
+import { HttpError } from "@/lib/http";
 import { getAssetIdFromUrl } from "@/lib/assets";
 import { describeSelections } from "@/lib/design-mode/selection";
 import { getMessageFiles } from "@/lib/project-chat/message";
@@ -174,7 +175,7 @@ export async function persistUserMessage(
       data: { claimedAt: new Date() },
     });
     if (claimed.count !== assetIds.length)
-      throw new Error("One or more attachments are unavailable");
+      throw new HttpError(409, "One or more attachments are unavailable");
   }
 
   const data = {
@@ -187,7 +188,10 @@ export async function persistUserMessage(
   if (edit) {
     // Publish the edit and its source baseline together before generation starts.
     await deleteMessageBranch(tx, projectId, edit.boundary, false);
-    await tx.chatMessage.update({ where: { id: message.id, projectId }, data });
+    await tx.chatMessage.update({
+      where: { id: message.id, projectId, role: ChatMessageRole.USER },
+      data: { ...data, modelParts: Prisma.DbNull },
+    });
     const head = await tx.project.findUniqueOrThrow({
       where: { id: projectId },
       select: { currentRevisionId: true },
@@ -224,13 +228,13 @@ export async function persistUserMessage(
     !isDeepStrictEqual(existing.parts, message.parts) ||
     !isDeepStrictEqual(existing.metadata ?? null, message.metadata ?? null)
   ) {
-    throw new Error("Message already exists");
+    throw new HttpError(409, "Message already exists");
   }
   const newer = await tx.chatMessage.findFirst({
     where: { projectId, ...messageBoundaryFilter(existing, "after") },
     select: { id: true },
   });
-  if (newer) throw new Error("This message already has a later turn");
+  if (newer) throw new HttpError(409, "This message already has a later turn");
 }
 
 export async function deleteMessageBranch(
@@ -271,7 +275,7 @@ export async function deleteMessageBranch(
 }
 
 /** A stored message as the chat shows it: a reply without its runs' activity, which the chat loads when it is opened. */
-function toProjectChatMessage(row: {
+export function toProjectChatMessage(row: {
   id: string;
   role: ChatMessageRole;
   parts: unknown;
@@ -376,14 +380,7 @@ export async function stageUserInputContinuation(
   return { ...storedMessage, parts };
 }
 
-type StoredMessageRow = {
-  id: string;
-  createdAt: Date;
-  role: ChatMessageRole;
-  parts: unknown;
-  metadata: unknown;
-  modelParts: unknown;
-};
+type StoredMessageRow = MessageBoundary & StoredModelRow;
 
 /** The project's stored messages between two boundaries, in conversation order. */
 export function getStoredMessages(

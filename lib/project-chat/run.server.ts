@@ -25,6 +25,7 @@ import {
   persistUserMessage,
   rowModelMessages,
   stageUserInputContinuation,
+  toProjectChatMessage,
   userModelMessage,
 } from "@/lib/project-chat/messages.server";
 import type {
@@ -542,7 +543,6 @@ async function serveProjectChat({
     runId: runRecord.id,
     lastMessage,
     regeneratedMessage,
-    editedMessage,
     branchBoundary,
     continuation: isUserInputContinuation,
   };
@@ -648,8 +648,10 @@ async function serveProjectChat({
         .catch(console.error);
       await settleFailedRun(
         runRecord.id,
-        session.lastVerificationFailure ??
-          "The run ended before completion. The last saved version is still available.",
+        error instanceof HttpError
+          ? error.message
+          : session.lastVerificationFailure ??
+            "The run ended before completion. The last saved version is still available.",
         workspaceSignal.aborted
           ? undefined
           : () => reloadCommittedRuntime(id, workspaceSignal),
@@ -678,13 +680,11 @@ async function serveProjectChat({
       });
     } else if (signal.aborted) {
       send({ type: "abort" });
-    } else if (!outcome || outcome.generationFailed) {
+    } else {
       send({
         type: "error",
         errorText: "Generation was interrupted. You can retry this run.",
       });
-    } else {
-      send({ type: "finish", finishReason: outcome.finishReason });
     }
   };
 
@@ -727,7 +727,6 @@ type Turn = {
   /** The submitted message: a new or edited user message, or the reply whose questions were answered. */
   lastMessage: ProjectChatMessage;
   regeneratedMessage: (MessageBoundary & { parts?: unknown }) | null;
-  editedMessage: MessageBoundary | null;
   /** Where the conversation branches: the regenerated reply or the edited message. */
   branchBoundary?: MessageBoundary;
   continuation: boolean;
@@ -749,7 +748,6 @@ async function prepareContext(
     projectId,
     lastMessage,
     regeneratedMessage,
-    editedMessage,
     branchBoundary,
     continuation,
   } = turn;
@@ -787,24 +785,13 @@ async function prepareContext(
     after: seed ? usable!.throughMessage : undefined,
   });
 
-  // The user message this run answers: the one just sent or edited, or the one before a regenerated reply.
+  // Regeneration uses the saved prompt preceding the reply, including its attachments.
+  const latestUser = rows.findLast(({ role }) => role === ChatMessageRole.USER);
   const runUser = continuation
     ? null
-    : editedMessage || lastMessage.role === "user"
-      ? lastMessage
-      : (() => {
-          const row = rows.findLast(
-            ({ role }) => role === ChatMessageRole.USER,
-          );
-          return row
-            ? ({
-                id: row.id,
-                role: "user",
-                parts: row.parts,
-                metadata: row.metadata ?? undefined,
-              } as ProjectChatMessage)
-            : null;
-        })();
+    : regeneratedMessage
+      ? latestUser && toProjectChatMessage(latestUser)
+      : lastMessage;
   const needsSource = Boolean(runUser?.metadata?.selections?.length);
   const source = await getProjectRevisionFiles(
     projectId,
@@ -817,6 +804,7 @@ async function prepareContext(
 
   const messages: ModelMessage[] = [...(seed ?? [])];
   let storedModelParts: ModelMessage[] = [];
+  let regeneratedPrompt: Prisma.ChatMessageUpdateArgs | undefined;
   if (continuation) {
     const last = rows.at(-1);
     if (last?.id !== lastMessage.id)
@@ -841,29 +829,23 @@ async function prepareContext(
           : null,
       },
     });
-    const runUserMessages = runUser
-      ? [contextNote, userModelMessage(runUser, source.files)]
-      : [contextNote];
+    if (!runUser) throw new Error("The original prompt is no longer available.");
+    const runUserMessages = [contextNote, userModelMessage(runUser, source.files)];
     for (const row of rows) {
-      if (row.id !== runUser?.id) messages.push(...rowModelMessages(row));
+      if (row.id !== runUser.id) messages.push(...rowModelMessages(row));
     }
     messages.push(...runUserMessages);
-    if (runUser) {
-      await prisma.chatMessage.update({
-        where: { id: runUser.id },
-        data: {
-          modelParts: runUserMessages as unknown as Prisma.InputJsonValue,
-        },
-      });
-    }
+    const promptUpdate = {
+      where: { id: runUser.id, projectId, role: ChatMessageRole.USER },
+      data: { modelParts: runUserMessages as unknown as Prisma.InputJsonValue },
+    };
+    // Keep the original branch intact until its replacement commits.
+    if (regeneratedMessage) regeneratedPrompt = promptUpdate;
+    else await prisma.chatMessage.update(promptUpdate);
   }
 
-  const latestUser =
-    runUser ??
-    [...rows].reverse().find(({ role }) => role === ChatMessageRole.USER);
-  const requiredAssetIds = latestUser
-    ? messageAssetIds([{ parts: latestUser.parts } as ProjectChatMessage])
-    : [];
+  const prompt = runUser ?? (latestUser && toProjectChatMessage(latestUser));
+  const requiredAssetIds = prompt ? messageAssetIds([prompt]) : [];
   await prepareProjectRuntime(
     projectId,
     {
@@ -881,6 +863,7 @@ async function prepareContext(
     expectedRevisionId,
     messages,
     storedModelParts,
+    regeneratedPrompt,
     requiredAssetIds,
   };
 }
@@ -940,8 +923,10 @@ async function saveTurn({
     const revisionId = publish ? (await publish(tx)).id : baseRevisionId;
     if (!publish)
       await publishProjectHead(tx, projectId, expectedRevisionId, revisionId);
-    if (regeneratedMessage)
+    if (regeneratedMessage && prepared.regeneratedPrompt) {
+      await tx.chatMessage.update(prepared.regeneratedPrompt);
       await deleteMessageBranch(tx, projectId, regeneratedMessage, true);
+    }
     const finishedAt = new Date();
     const data = {
       revisionId,
