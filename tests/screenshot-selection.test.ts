@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { selectScreenshots } from "../lib/runtime/web-scrape.server.ts";
+import { evenlySelectItems, selectScreenshots } from "../lib/runtime/web-scrape.server.ts";
 
 type Capture = { id: string; scrollY: number; bytes: Uint8Array };
 
@@ -28,20 +28,16 @@ test("keeps the later of two identical frames so coverage reaches its scroll pos
   );
 });
 
-test("selection still caps frames while retaining the bottom frame", () => {
-  const selected = selectScreenshots(
-    [
-      capture("frame-0", 0, 0),
-      capture("frame-1", 999, 1),
-      capture("frame-2", 1998, 2),
-      capture("frame-3", 2997, 3),
-      capture("frame-4", 3996, 4),
-    ],
-    3,
-  );
+test("a single preview keeps the opening, while model sampling keeps the end", () => {
+  const frames = [capture("first", 0, 1), capture("last", 999, 2)];
+  assert.deepEqual(selectScreenshots(frames, 1), [frames[0]]);
+  assert.deepEqual(evenlySelectItems(frames, 1), [frames[1]]);
+});
 
+test("sampling covers both ends and rounds intermediate positions", () => {
+  const frames = Array.from({ length: 6 }, (_, i) => capture(String(i), i * 100, i));
   assert.deepEqual(
-    selected.map((entry) => entry.scrollY),
-    [0, 1998, 3996],
+    selectScreenshots(frames, 4).map((entry) => entry.scrollY),
+    [0, 200, 300, 500],
   );
 });

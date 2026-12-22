@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { FilePart, TextPart } from "@/ai/model/messages";
 import type { ToolParams } from "@/ai/tools";
 import {
+  evenlySelectItems,
   scrapeRenderedPage,
   type RenderedPageScrape,
 } from "@/lib/runtime/web-scrape.server";
@@ -10,21 +11,6 @@ import { toolFailure, toolOutputSchema } from "@/ai/tools/schemas";
 import { storeGeneratedImageAsset } from "@/ai/generated-assets.server";
 import { getAssetIdFromUrl } from "@/lib/assets";
 import { tool } from "./tool";
-
-/** `limit` items spread evenly over the list, always including the last. */
-export function evenlySelectItems<T>(items: readonly T[], limit: number) {
-  const safeLimit = Math.max(0, Math.trunc(limit));
-  if (safeLimit === 0) return [];
-  if (items.length <= safeLimit) return [...items];
-  if (safeLimit === 1) return [items.at(-1)!];
-
-  return Array.from({ length: safeLimit }, (_, index) => {
-    const sourceIndex = Math.round(
-      (index * (items.length - 1)) / (safeLimit - 1),
-    );
-    return items[sourceIndex]!;
-  });
-}
 
 const INITIAL_MODEL_SCREENSHOTS = 10;
 const PUBLIC_REF_SCREENSHOTS = 5;

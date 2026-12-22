@@ -83,6 +83,21 @@ export function pageSelector(value: string) {
   return css ? selector : `::-p-text(${selector.replace(/[\\()]/g, "\\$&")})`;
 }
 
+/** `limit` items spread evenly over the list, always including the last. */
+export function evenlySelectItems<T>(items: readonly T[], limit: number) {
+  const safeLimit = Math.max(0, Math.trunc(limit));
+  if (safeLimit === 0) return [];
+  if (items.length <= safeLimit) return [...items];
+  if (safeLimit === 1) return [items.at(-1)!];
+
+  return Array.from({ length: safeLimit }, (_, index) => {
+    const sourceIndex = Math.round(
+      (index * (items.length - 1)) / (safeLimit - 1),
+    );
+    return items[sourceIndex]!;
+  });
+}
+
 export function selectScreenshots<T extends { bytes: Uint8Array }>(
   screenshots: readonly T[],
   maxScreenshots: number,
@@ -94,20 +109,9 @@ export function selectScreenshots<T extends { bytes: Uint8Array }>(
   const unique: T[] = [];
 
   for (const screenshot of screenshots) {
-    const duplicateIndex = unique.findIndex((candidate) => {
-      if (candidate.bytes.byteLength !== screenshot.bytes.byteLength) {
-        return false;
-      }
-
-      for (let i = 0; i < screenshot.bytes.byteLength; i++) {
-        if (candidate.bytes[i] !== screenshot.bytes[i]) {
-          return false;
-        }
-      }
-
-      return true;
-    });
-
+    const duplicateIndex = unique.findIndex(
+      (candidate) => Buffer.compare(candidate.bytes, screenshot.bytes) === 0,
+    );
     if (duplicateIndex >= 0) {
       // Keep the later capture: it carries the lower scroll position, which is
       // what capture-coverage checks need even when the pixels are identical.
@@ -116,20 +120,10 @@ export function selectScreenshots<T extends { bytes: Uint8Array }>(
     unique.push(screenshot);
   }
 
-  if (unique.length <= maxScreenshots) {
-    return unique;
-  }
-
-  if (maxScreenshots === 1) {
-    return [unique[0]];
-  }
-
-  const lastIndex = unique.length - 1;
-
-  return Array.from({ length: maxScreenshots }, (_, i) => {
-    const index = Math.round((i * lastIndex) / (maxScreenshots - 1));
-    return unique[index];
-  });
+  // A single preview shows the opening frame. Larger sets include both ends.
+  return maxScreenshots === 1
+    ? unique.slice(0, 1)
+    : evenlySelectItems(unique, maxScreenshots);
 }
 
 const MAX_DIAGNOSTICS = 10;
