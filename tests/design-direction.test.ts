@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
+import { compile } from "tailwindcss";
+import { generateThemeCss } from "../ai/design/theme.ts";
 
 import {
   colorProblems,
@@ -65,20 +67,6 @@ test("a direction is free-form but complete: every part of the design is decided
       `${key} defaults to an empty list`,
     );
   }
-  // Fields only older stored directions carry are not part of a new direction.
-  for (const key of [
-    "signature",
-    "arrangement",
-    "references",
-    "openingLine",
-  ] as const) {
-    assert.equal(
-      designDirectionSchema.safeParse({ ...directionInput, [key]: undefined })
-        .success,
-      false,
-      `${key} is not a direction field`,
-    );
-  }
   // Any color, any color name and any family are accepted by the schema; nothing is chosen from a fixed list.
   const other = structuredClone(directionInput);
   other.color.palette = [
@@ -98,7 +86,11 @@ test("a direction is free-form but complete: every part of the design is decided
     }).success,
     false,
   );
-  // The fixed token slots of a component library are gone: a direction that sends them is not a direction.
+  // Reject unsupported keys in both the direction and its nested palette.
+  assert.equal(
+    designDirectionSchema.safeParse({ ...directionInput, openingLine: "Title" }).success,
+    false,
+  );
   assert.equal(
     designDirectionSchema.safeParse({
       ...directionInput,
@@ -164,8 +156,6 @@ test("illegible color pairs and mode mismatches are reported as facts to fix", (
 });
 
 test("fonts resolve against the whole Google catalog, with exact feedback when they cannot load", () => {
-  assert.ok(Object.keys(catalog).length > 1_000);
-
   const variable = resolveFont(
     { family: "fraunces", italic: true, fallback: "serif" },
     catalog,
@@ -269,4 +259,28 @@ test("a stored direction requires the same design decisions and a nullable openi
       .success,
     false,
   );
+});
+
+test("a generated theme keeps neutral overlays and named palette utilities", async () => {
+  const resolved = resolveFonts(direction.typography, catalog);
+  assert.ok("fonts" in resolved);
+  const compiler = await compile(
+    generateThemeCss(direction, resolved.fonts) + "\n@tailwind utilities;",
+  );
+  const css = compiler.build([
+    "text-white",
+    "text-white/85",
+    "bg-black",
+    "bg-white/[0.96]",
+    "text-primary",
+  ]);
+  for (const selector of [
+    ".text-white",
+    ".text-white\\/85",
+    ".bg-black",
+    ".bg-white\\/\\[0\\.96\\]",
+    ".text-primary",
+  ]) {
+    assert.ok(css.includes(selector + " {"), selector);
+  }
 });

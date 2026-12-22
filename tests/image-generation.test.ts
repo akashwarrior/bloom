@@ -3,7 +3,9 @@ import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 
 process.env.MUSE_API_KEY = "image-generation-test";
-const { generateProjectImage } = await import("../ai/image-generation.ts");
+const { generateProjectImage, isModelCapacityError } = await import(
+  "../ai/image-generation.ts"
+);
 const { imageModel: model } = await import("../ai/config.ts");
 
 const concurrency = 6;
@@ -262,3 +264,14 @@ test(
     assert.equal(requests, 5);
   },
 );
+
+test("recognizes direct and wrapped capacity failures", () => {
+  assert.equal(isModelCapacityError({ statusCode: 429 }), true);
+  assert.equal(
+    isModelCapacityError({
+      cause: new Error("Resource exhausted. Please check quota."),
+    }),
+    true,
+  );
+  assert.equal(isModelCapacityError(new Error("Invalid tool input")), false);
+});

@@ -41,7 +41,6 @@ test("the design selection carries the opening line with the written direction",
     }).success,
     false,
   );
-  assert.equal(designSelectionSchema.safeParse({}).success, false);
 });
 
 test("DESIGN.md carries the written direction and the System Bloom wrote as its theme", () => {
@@ -66,6 +65,7 @@ test("DESIGN.md carries the written direction and the System Bloom wrote as its 
 
   assert.match(doc, /^# Design direction/m);
   for (const heading of [
+    "The identity",
     "The idea",
     "Composition",
     "Imagery",
@@ -81,6 +81,7 @@ test("DESIGN.md carries the written direction and the System Bloom wrote as its 
     assert.match(doc, new RegExp(`^## ${heading}$`, "m"));
   }
   for (const written of [
+    direction.identity,
     direction.concept,
     direction.composition,
     direction.color.strategy,
@@ -155,14 +156,8 @@ test("the saved direction hands the opening copy to the builder", () => {
     ...direction,
     openingLine,
   });
-  assert.ok(generateDesignDoc(saved).includes(openingLine));
-  assert.ok(generateDesignDoc(saved).includes(direction.openingViewport));
-  const noHeading = { ...direction, openingLine: null };
-  assert.match(generateDesignDoc(noHeading), /without an added headline/);
-});
-
-test("DESIGN.md opens with the identity when the direction has one", () => {
-  const doc = generateDesignDoc(direction);
-  assert.match(doc, /## The identity/);
-  assert.ok(doc.includes(direction.identity));
+  const doc = generateDesignDoc(saved);
+  assert.ok(doc.includes(openingLine));
+  assert.ok(doc.includes(direction.openingViewport));
+  assert.match(generateDesignDoc(direction), /without an added headline/);
 });

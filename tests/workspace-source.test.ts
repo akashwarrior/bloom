@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { SourceFiles } from "../lib/runtime/source-files.server.ts";
 import { SCRIPTS } from "../lib/runtime/workspace-scripts.ts";
 
 function snapshot(dir: string, mode: string, filter = {}) {
@@ -154,36 +155,20 @@ test("command digests track symlinks without following them and capture rejects 
 });
 
 test("targeted source batches can create new files and delete their last tracked path", () => {
-  const moduleUrl = new URL(
-    "../lib/runtime/source-files.server.ts",
-    import.meta.url,
+  const paths = ["DESIGN.md", ".bloom/design.json"];
+  const source = new SourceFiles([]);
+  assert.deepEqual(source.readBounded([{ path: paths[0] }]).files, [
+    { status: "error", path: paths[0], error: "File not found" },
+  ]);
+  const create = source.applyAtomic(
+    paths.map((path) => ({ type: "create", path, content: "test" })),
   );
-  const result = spawnSync(
-    process.execPath,
-    [
-      "--conditions=react-server",
-      "--input-type=module",
-      "--eval",
-      `
-      import assert from "node:assert/strict";
-      import { SourceFiles } from ${JSON.stringify(moduleUrl.href)};
+  assert.deepEqual(create.changedPaths, [...paths].sort());
+  assert.equal(source.toSourceFiles().length, 2);
 
-      const paths = ["DESIGN.md", ".bloom/design.json"];
-      const source = new SourceFiles([]);
-      assert.deepEqual(source.readBounded([{ path: paths[0] }]).files, [
-        { status: "error", path: paths[0], error: "File not found" },
-      ]);
-
-      const create = source.applyAtomic(paths.map((path) => ({ type: "create", path, content: "test" })));
-      assert.deepEqual(create.changedPaths, [...paths].sort());
-      assert.equal(source.toSourceFiles().length, 2);
-
-      const remove = source.applyAtomic(paths.map((path) => ({ type: "delete", path })));
-      assert.deepEqual(remove.changedPaths, create.changedPaths);
-      assert.deepEqual(source.toSourceFiles(), []);
-    `,
-    ],
-    { encoding: "utf-8" },
+  const remove = source.applyAtomic(
+    paths.map((path) => ({ type: "delete", path })),
   );
-  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(remove.changedPaths, create.changedPaths);
+  assert.deepEqual(source.toSourceFiles(), []);
 });

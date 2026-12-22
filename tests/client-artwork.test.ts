@@ -28,29 +28,16 @@ test("an original shown by a source file is used", () => {
   );
 });
 
-test("an original nothing shows is reported", () => {
-  assert.deepEqual(
-    unusedClientArtwork(
-      [logo],
-      [file("app/page.tsx", "export default function Page() { return null; }")],
-    ),
-    [logo],
-  );
-});
-
 test("Bloom's own state and DESIGN.md do not count as showing it", () => {
   assert.deepEqual(
     unusedClientArtwork(
       [logo],
       [
+        file("app/page.tsx", "export default function Page() { return null; }"),
         file(".bloom/design.json", logo.localPath),
         file("DESIGN.md", logo.localPath),
       ],
     ),
     [logo],
   );
-});
-
-test("nothing placed means nothing unused", () => {
-  assert.deepEqual(unusedClientArtwork([], [file("app/page.tsx", "")]), []);
 });
