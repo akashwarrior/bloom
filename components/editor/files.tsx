@@ -30,7 +30,9 @@ export function Files({ className }: { className?: string }) {
   const tabs = preferred.filter((path) =>
     files.some((file) => file.path === path),
   );
-  const path = chosen ?? tabs[0] ?? files[0]?.path ?? null;
+  const path = files.some((file) => file.path === chosen)
+    ? chosen
+    : tabs[0] ?? files[0]?.path ?? null;
   const binary =
     files.find((file) => file.path === path)?.mediaType ===
     "application/octet-stream";
@@ -138,6 +140,14 @@ export function Files({ className }: { className?: string }) {
       </div>
       {s.files.isPending || file.isFetching ? (
         <LoaderCircle className="mx-auto mt-10 size-5 animate-spin text-muted-foreground" />
+      ) : s.files.isError || file.isError ? (
+        <Button
+          variant="link"
+          className="m-auto"
+          onClick={() => void (s.files.isError ? s.files : file).refetch()}
+        >
+          Retry loading {s.files.isError ? "files" : "file"}
+        </Button>
       ) : !path ? (
         <div className="grid flex-1 place-items-center text-center text-sm text-muted-foreground">
           <div>
