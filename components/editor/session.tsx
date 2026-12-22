@@ -10,21 +10,14 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { readJsonResponse } from "@/lib/http";
-import { projectQueryKey } from "@/lib/projects/query";
-import type { RuntimeState } from "@/lib/runtime/protocol";
-import { staticRoutePaths } from "@/lib/runtime/site-routes";
+import { projectQueryKey, refreshProject } from "@/lib/projects/query";
+import { emptyRuntimeState, type RuntimeState } from "@/lib/runtime/protocol";
+import { isAppPageFile, staticRoutePaths } from "@/lib/runtime/site-routes";
 
 export type Panel = "chat" | "preview" | "files" | "history";
 type ProjectFile = { path: string; size: number; mediaType: string };
 
-const initialRuntimeState: RuntimeState = {
-  status: "starting",
-  previewUrl: null,
-  revisionId: null,
-  logs: [],
-  diagnostics: [],
-  error: null,
-};
+const initialRuntimeState = emptyRuntimeState("starting");
 
 function useProjectRuntime(projectId: string, visible: boolean) {
   const client = useQueryClient();
@@ -56,14 +49,11 @@ function useProjectRuntime(projectId: string, visible: boolean) {
     },
     onSuccess: (state) => client.setQueryData(queryKey, state),
     onError: (error) => toast.error(error.message),
-    onSettled: () => client.invalidateQueries({ queryKey }),
+    // Starting a blank preview creates the project's first saved revision.
+    onSettled: () => refreshProject(client, projectId),
   });
   const state = status.isError
-    ? {
-        ...initialRuntimeState,
-        status: "error" as const,
-        error: status.error.message,
-      }
+    ? emptyRuntimeState("error", status.error.message)
     : (status.data ?? initialRuntimeState);
   return {
     state,
@@ -82,7 +72,7 @@ function useEditorState({
   const [panel, setPanel] = useState<Panel>("chat");
   const [selecting, setSelecting] = useState(false);
   const [phone, setPhone] = useState(false);
-  const [path, setPath] = useState("/");
+  const [selectedPath, setPath] = useState("/");
   const [full, setFull] = useState(false);
   const [reload, setReload] = useState(0);
   const runtime = useProjectRuntime(projectId, panel !== "files");
@@ -97,9 +87,10 @@ function useEditorState({
   const routes = useMemo(() => {
     const pages = (files.data?.files ?? [])
       .map((file) => file.path)
-      .filter((file) => /^app\/(.+\/)?page\.[jt]sx?$/.test(file));
+      .filter(isAppPageFile);
     return [...new Set(["/", ...staticRoutePaths(pages)])].sort();
   }, [files.data]);
+  const path = routes.includes(selectedPath) ? selectedPath : "/";
   const previewUrl = runtime.state.previewUrl
     ? new URL(path.replace(/^\/*/, "/"), runtime.state.previewUrl).toString()
     : null;

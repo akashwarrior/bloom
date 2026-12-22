@@ -317,8 +317,7 @@ export const applyChanges = ({
 
       const { contents, validation, tscError } = result;
       for (const { path, after } of contents) {
-        session.recordPagePath(path, after !== null);
-        session.editedPaths.add(path);
+        session.recordFileChange(path, after !== null);
       }
 
       const imageNote = await imageNoteFor(projectId, contents);

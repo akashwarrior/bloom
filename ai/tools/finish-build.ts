@@ -6,7 +6,7 @@ import type { ToolParams } from "@/ai/tools";
 import { toolFailure, toolOutputSchema } from "@/ai/tools/schemas";
 import { capturePreview, replayInteraction } from "@/ai/tools/web-scrape";
 import { projectImageIndex } from "@/ai/generated-assets.server";
-import { routeOfFile } from "@/lib/runtime/site-routes";
+import { isAppPageFile, staticRouteOfFile } from "@/lib/runtime/site-routes";
 import {
   sweepProjectSite,
   type SiteSweep,
@@ -31,7 +31,7 @@ export function reviewRoute({
   pagePath: string | null;
 }) {
   if (designedThisRun && wroteHomepage) return "/";
-  return previewUrl ?? (pagePath ? routeOfFile(pagePath) : "/");
+  return previewUrl ?? (pagePath && staticRouteOfFile(pagePath)) ?? "/";
 }
 
 async function siteSweepLines(
@@ -145,7 +145,6 @@ type FinishContext = Pick<
   "projectId" | "signal" | "session" | "logger"
 >;
 type Verification = { blocking: string[]; verified: string[] };
-const APP_PAGE_FILE = /^app\/(?:.*\/)?page\.[jt]sx?$/;
 
 function checkRoutes(
   session: FinishContext["session"],
@@ -322,14 +321,14 @@ export const finishBuild = (context: FinishContext) => {
         }
 
         const routeFiles = snapshot.flatMap(({ path }) =>
-          APP_PAGE_FILE.test(path) ? [path] : [],
+          isAppPageFile(path) ? [path] : [],
         );
         checkRoutes(session, routeFiles, checks);
         const route = reviewRoute({
           designedThisRun: session.designedThisRun,
-          wroteHomepage:
-            session.editedPaths.has("app/page.tsx") &&
-            routeFiles.includes("app/page.tsx"),
+          wroteHomepage: routeFiles.some(
+            (path) => session.editedPaths.has(path) && staticRouteOfFile(path) === "/",
+          ),
           previewUrl: session.previewUrl,
           pagePath: session.lastPagePath,
         });

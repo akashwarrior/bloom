@@ -114,7 +114,12 @@ export const runCommand = ({ projectId, signal, write, session }: ToolParams) =>
         };
       }
 
-      if (result.changedFiles.length) session.recordEdit();
+      if (result.changedFiles.length) {
+        session.recordEdit();
+        for (const { path, type } of result.changedFiles) {
+          session.recordFileChange(path, type !== "delete");
+        }
+      }
       const { exitCode, durationMs, outputTruncated } = result;
       const shellResult = { exitCode, durationMs, outputTruncated };
       if (exitCode === 0 && !result.timedOut) {

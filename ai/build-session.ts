@@ -1,3 +1,4 @@
+import { isAppPageFile } from "@/lib/runtime/site-routes";
 import type { DesignDirection } from "@/ai/design/direction";
 
 import type { DesignNotes } from "@/ai/design/design-skill";
@@ -117,8 +118,9 @@ export class BuildSession {
   }
 
   /** Remembers the page route the main agent actually edited, not a route invented by the design tool. */
-  recordPagePath(path: string, exists: boolean) {
-    if (!/^app\/(?:.*\/)?page\.tsx$/.test(path)) return;
+  recordFileChange(path: string, exists: boolean) {
+    this.editedPaths.add(path);
+    if (!isAppPageFile(path)) return;
     if (exists) this.#lastPagePath = path;
     else if (this.#lastPagePath === path) this.#lastPagePath = null;
   }

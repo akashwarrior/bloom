@@ -1,42 +1,53 @@
 /** Routes of a Next.js app and the names of its source files, as the site sweep needs them. */
 
+/** Only standalone pages can be opened directly in the preview. */
+export function isAppPageFile(file: string) {
+  return /^app\/(?:[^_@/][^/]*\/)*page\.[jt]sx?$/.test(file);
+}
+
 /** `app/(site)/activities/[slug]/page.tsx` is `/activities/[slug]`. */
 export function routeOfFile(file: string) {
   const segments = file
     .split("/")
     .slice(1, -1)
-    .filter((segment) => !/^\(.*\)$/.test(segment));
+    .filter((segment) => !/^\(.*\)$/.test(segment))
+    .map((segment) => segment.replace(/^%5F/i, "_"));
   return `/${segments.join("/")}`;
 }
 
-const isDynamic = (route: string) => /\[/.test(route);
-
-function routePattern(route: string) {
-  const parts = route
-    .split("/")
-    .filter(Boolean)
-    .map((segment) => {
-      if (/^\[\[\.\.\.[^\]]+\]\]$/.test(segment)) return "(?:/.*)?";
-      if (/^\[\.\.\.[^\]]+\]$/.test(segment)) return "/.+";
-      if (/^\[[^\]]+\]$/.test(segment)) return "/[^/]+";
-      return `/${segment.replace(/[.*+?^${}()|\\]/g, "\\$&")}`;
-    });
-  return new RegExp(`^${parts.join("") || "/"}$`);
+export function staticRouteOfFile(file: string) {
+  const route = routeOfFile(file);
+  return route.includes("[") ? null : route;
 }
 
-/** The page file that renders a path, preferring a static route over a dynamic one. */
+/** Compare path segments in order, preferring static matches, then parameters, then catch-alls. */
+function matchRoute(route: string, path: string[]) {
+  let rank = "";
+  const segments = route.split("/").filter(Boolean);
+  for (const [i, segment] of segments.entries()) {
+    if (segment.startsWith("[[...")) return rank + "3";
+    if (!path[i]) return null;
+    if (segment.startsWith("[...")) return rank + "2";
+    if (segment.startsWith("[")) rank += "1";
+    else if (segment === path[i]) rank += "0";
+    else return null;
+  }
+  return segments.length === path.length ? rank : null;
+}
+
 export function routeFileFor(path: string, routeFiles: readonly string[]) {
-  const matches = routeFiles
-    .map((file) => ({ file, route: routeOfFile(file) }))
-    .filter(({ route }) => routePattern(route).test(path));
-  return (
-    (matches.find(({ route }) => !isDynamic(route)) ?? matches[0])?.file ?? null
-  );
+  const segments = path.split(/[?#]/, 1)[0].split("/").filter(Boolean);
+  let best: { file: string; rank: string } | undefined;
+  for (const file of routeFiles) {
+    const rank = matchRoute(routeOfFile(file), segments);
+    if (rank !== null && (!best || rank < best.rank)) best = { file, rank };
+  }
+  return best?.file ?? null;
 }
 
 /** Page files whose route has no dynamic segment; the site sweep opens these even when nothing links to them. */
 export function staticRoutePaths(routeFiles: readonly string[]) {
-  return routeFiles.map(routeOfFile).filter((route) => !isDynamic(route));
+  return routeFiles.map(staticRouteOfFile).filter((route) => route !== null);
 }
 
 const AUTHORED =

@@ -62,16 +62,18 @@ test("page tracking remembers the last page route edited in the run", () => {
   const session = new BuildSession();
   assert.equal(session.lastPagePath, null);
 
-  session.recordPagePath("components/hero.tsx", true);
+  session.recordFileChange("components/hero.tsx", true);
+  session.recordFileChange("app/_draft/page.tsx", true);
+  session.recordFileChange("app/@sidebar/page.tsx", true);
   assert.equal(session.lastPagePath, null);
 
-  session.recordPagePath("app/page.tsx", true);
+  session.recordFileChange("app/page.tsx", true);
   assert.equal(session.lastPagePath, "app/page.tsx");
 
-  session.recordPagePath("app/dashboard/page.tsx", true);
-  assert.equal(session.lastPagePath, "app/dashboard/page.tsx");
+  session.recordFileChange("app/(main)/dashboard/page.jsx", true);
+  assert.equal(session.lastPagePath, "app/(main)/dashboard/page.jsx");
 
-  session.recordPagePath("app/dashboard/page.tsx", false);
+  session.recordFileChange("app/(main)/dashboard/page.jsx", false);
   assert.equal(session.lastPagePath, null);
 });
 
