@@ -83,10 +83,12 @@ function read(request: UiDocsRequest): UiDocsResult {
   }
 }
 
-test("a component's overview is its description, example, composition and styling hooks, not the whole page", () => {
-  const { pages, unknown } = read([{ name: "Dialog", section: null }]);
-  assert.deepEqual(unknown, []);
-  const [page] = pages;
+test("the builder gets a component overview with the names of the remaining sections", () => {
+  const result = read([
+    { name: "Dialog", section: null },
+    { name: "modal", section: null },
+  ]);
+  const [page] = result.pages;
   assert.ok(page);
   assert.match(
     page.content,
@@ -109,6 +111,17 @@ test("a component's overview is its description, example, composition and stylin
   );
   assert.deepEqual(page.otherSections, ["Forms", "API Reference"]);
   assert.equal(page.truncated, false);
+
+  const text = formatUiDocs(result);
+  assert.match(text, /^# ui-sdk: Dialog\n\n# Dialog/);
+  assert.match(
+    text,
+    /Other sections of this page \(request by name\): Forms, API Reference\./,
+  );
+  assert.match(
+    text,
+    /No page for: modal\. Available: alert-dialog, dialog, popups\./,
+  );
 });
 
 test("a named section is returned in full up to its limit, matched loosely by heading", () => {
@@ -137,22 +150,4 @@ test("guides are read too, hyphenated names resolve, and an unknown name lists w
   assert.match(pages[1]?.content ?? "", /^# Alert Dialog/);
   assert.deepEqual(unknown, ["modal", "core"]);
   assert.deepEqual(available, ["alert-dialog", "dialog", "popups"]);
-});
-
-test("the builder reads documentation as Markdown with the remaining sections named", () => {
-  const text = formatUiDocs(
-    read([
-      { name: "dialog", section: null },
-      { name: "modal", section: null },
-    ]),
-  );
-  assert.match(text, /^# ui-sdk: dialog\n\n# Dialog/);
-  assert.match(
-    text,
-    /Other sections of this page \(request by name\): Forms, API Reference\./,
-  );
-  assert.match(
-    text,
-    /No page for: modal\. Available: alert-dialog, dialog, popups\./,
-  );
 });

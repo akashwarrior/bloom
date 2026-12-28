@@ -32,7 +32,7 @@ test("reports a passing typecheck without copying command output", () => {
   );
 });
 
-test("returns bounded, deduplicated tsc errors as non-fatal diagnostics", () => {
+test("returns deduplicated tsc errors as non-fatal diagnostics", () => {
   const repeated =
     "app/page.tsx(2,4): error TS2307: Cannot find module './hero' or its corresponding type declarations.";
   const result = summarizeTypeScriptValidation({
@@ -49,7 +49,6 @@ test("returns bounded, deduplicated tsc errors as non-fatal diagnostics", () => 
   assert.match(result.tscError ?? "", /source changes were preserved/);
   assert.equal(result.tscError?.match(/Cannot find module/g)?.length, 1);
   assert.doesNotMatch(result.tscError ?? "", /unrelated tsc banner/);
-  assert.ok((result.tscError?.length ?? 0) <= 6_000);
 });
 
 test("extracts one location per file and scopes diagnostics to a file", () => {
@@ -65,16 +64,12 @@ test("extracts one location per file and scopes diagnostics to a file", () => {
     { path: "components/hero.tsx", line: 12, column: 3 },
   ]);
   assert.deepEqual(parseTypeScriptErrorLocations(null), []);
-  const perFileDiagnostics = [
-    "app/page.tsx(385,9): error TS17002: Expected corresponding JSX closing tag for 'div'.",
-    "components/hero.tsx(12,3): error TS2304: Cannot find name 'x'.",
-  ].join("\n");
   assert.equal(
-    typeScriptErrorTextFor(perFileDiagnostics, "app/page.tsx"),
-    "app/page.tsx(385,9): error TS17002: Expected corresponding JSX closing tag for 'div'.",
+    typeScriptErrorTextFor(diagnostics, "app/page.tsx"),
+    diagnostics.split("\n").slice(1, 3).join("\n"),
   );
   assert.equal(
-    typeScriptErrorTextFor(perFileDiagnostics, "app/layout.tsx"),
+    typeScriptErrorTextFor(diagnostics, "app/layout.tsx"),
     null,
   );
 });

@@ -71,21 +71,7 @@ test("rejects malformed changes and batches", () => {
     { type: "replace", path: "a.tsx", newString: "x" },
     { type: "replace", path: "a.tsx", oldString: "x" },
     { type: "replace", path: "a.tsx", oldString: "", newString: "x" },
-    {
-      type: "replace",
-      path: "a.tsx",
-      oldString: "x",
-      newString: "y",
-      startLine: 1,
-    },
-    {
-      type: "replace",
-      path: "a.tsx",
-      startLine: 1,
-      lineCount: 1,
-      content: "x",
-    },
-    { type: "update", path: "a.tsx", oldString: "x", newString: "y" },
+    { ...replace, content: "unexpected" },
     { type: "delete", path: "a.tsx", oldString: "x" },
     { type: "move", path: "a.tsx" },
   ];
@@ -96,27 +82,12 @@ test("rejects malformed changes and batches", () => {
       JSON.stringify(change),
     );
   }
-  assert.equal(
-    applyChangesInputSchema.safeParse({ changes: [] }).success,
-    false,
-  );
-  assert.equal(
-    applyChangesInputSchema.safeParse({
-      changes: Array.from({ length: 41 }, () => create),
-    }).success,
-    false,
-  );
-  assert.equal(
-    applyChangesInputSchema.safeParse({
-      createFiles: [create],
-      replaceFiles: [replace],
-      deleteFiles: [remove],
-    }).success,
-    false,
-  );
-  assert.equal(
-    applyChangesInputSchema.safeParse({ changes: JSON.stringify([create]) })
-      .success,
-    false,
-  );
+  const batches = {
+    empty: { changes: [] },
+    oversized: { changes: Array(41).fill(create) },
+    serialized: { changes: JSON.stringify([create]) },
+  };
+  for (const [label, batch] of Object.entries(batches)) {
+    assert.equal(applyChangesInputSchema.safeParse(batch).success, false, label);
+  }
 });

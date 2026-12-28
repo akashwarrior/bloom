@@ -12,11 +12,9 @@ const passed = {
 };
 
 const failed = {
+  ...passed,
   status: "failed" as const,
   exitCode: 2,
-  durationMs: 60,
-  timedOut: false,
-  outputTruncated: false,
 };
 
 test("reports created and deleted files without validation noise", () => {
@@ -64,32 +62,19 @@ test("attaches each tsc error to its own file", () => {
     "app/page.tsx(2,4): error TS17002: Expected corresponding JSX closing tag.",
     "components/hero.tsx(1,1): error TS2304: Cannot find name 'x'.",
   ].join("\n");
+  const contents = [
+    { path: "app/page.tsx", after: "one\ntwo\nthree" },
+    { path: "components/hero.tsx", after: "hero" },
+    { path: "app/layout.tsx", after: "layout" },
+  ];
   const files = buildApplyChangesFiles(
-    [
-      {
-        path: "app/page.tsx",
-        operation: "edited",
-        addedLines: 1,
-        deletedLines: 0,
-      },
-      {
-        path: "components/hero.tsx",
-        operation: "edited",
-        addedLines: 1,
-        deletedLines: 0,
-      },
-      {
-        path: "app/layout.tsx",
-        operation: "edited",
-        addedLines: 1,
-        deletedLines: 0,
-      },
-    ],
-    [
-      { path: "app/page.tsx", after: "one\ntwo\nthree" },
-      { path: "components/hero.tsx", after: "hero" },
-      { path: "app/layout.tsx", after: "layout" },
-    ],
+    contents.map(({ path }) => ({
+      path,
+      operation: "edited",
+      addedLines: 1,
+      deletedLines: 0,
+    })),
+    contents,
     { validation: failed, tscError },
   );
 
@@ -109,45 +94,31 @@ test("attaches each tsc error to its own file", () => {
 test("attaches unattributed and timeout errors to the first file", () => {
   const tscError =
     "TypeScript check exited with code 2. The source changes were preserved.\ncomponents/unrelated.tsx(4,1): error TS2304: Cannot find name 'x'.";
-  const files = buildApplyChangesFiles(
-    [
-      {
-        path: "app/page.tsx",
-        operation: "edited",
-        addedLines: 1,
-        deletedLines: 1,
-      },
-    ],
-    [{ path: "app/page.tsx", after: "one" }],
-    { validation: failed, tscError },
-  );
+  const path = "app/page.tsx";
+  const changes = [
+    { path, operation: "edited" as const, addedLines: 1, deletedLines: 1 },
+  ];
+  const contents = [{ path, after: "one" }];
+  const files = buildApplyChangesFiles(changes, contents, {
+    validation: failed,
+    tscError,
+  });
 
   assert.equal(files[0]?.validation?.status, "failed");
   assert.equal(files[0]?.tscError, tscError);
 
   const timeoutError =
     "TypeScript check timed out. The source changes were preserved.";
-  const timedOut = buildApplyChangesFiles(
-    [
-      {
-        path: "app/page.tsx",
-        operation: "edited",
-        addedLines: 1,
-        deletedLines: 1,
-      },
-    ],
-    [{ path: "app/page.tsx", after: "one" }],
-    {
-      validation: {
-        status: "timed-out",
-        exitCode: null,
-        durationMs: 90_000,
-        timedOut: true,
-        outputTruncated: false,
-      },
-      tscError: timeoutError,
+  const timedOut = buildApplyChangesFiles(changes, contents, {
+    validation: {
+      ...failed,
+      status: "timed-out",
+      exitCode: null,
+      durationMs: 90_000,
+      timedOut: true,
     },
-  );
+    tscError: timeoutError,
+  });
   assert.equal(timedOut[0]?.validation?.status, "timed-out");
   assert.equal(timedOut[0]?.tscError, timeoutError);
 });

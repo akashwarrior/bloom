@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
+import timers from "node:timers/promises";
+import {
+  generateProjectImage,
+  isModelCapacityError,
+} from "../ai/image-generation.ts";
+import { imageModel as model } from "../ai/config.ts";
 
 process.env.MUSE_API_KEY = "image-generation-test";
-const { generateProjectImage, isModelCapacityError } = await import(
-  "../ai/image-generation.ts"
-);
-const { imageModel: model } = await import("../ai/config.ts");
 
 const concurrency = 6;
 const imageResponse = () =>
@@ -187,13 +189,28 @@ test(
   "a timeout or server error is tried once more, and a rejected request is not",
   { timeout: 10_000 },
   async (t) => {
+    const delays: number[] = [];
+    const sleep = t.mock.method(timers, "setTimeout", async (ms: number) => {
+      delays.push(ms);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      sleep.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const deadline = new AbortController();
     const timeout = AbortSignal.timeout;
-    t.mock.method(AbortSignal, "timeout", (duration: number) =>
-      timeout(duration === 180_000 ? 20 : duration),
+    t.mock.method(AbortSignal, "timeout", (ms: number) =>
+      ms === 180_000 && !deadline.signal.aborted ? deadline.signal : timeout(ms),
     );
     let requests = 0;
-    let respond = (options?: RequestInit) =>
-      requests === 1 ? hang(options) : Promise.resolve(imageResponse());
+    let respond = (options?: RequestInit): Promise<Response> => {
+      if (requests > 1) return Promise.resolve(imageResponse());
+      const pending = hang(options);
+      deadline.abort(new DOMException("Timed out", "TimeoutError"));
+      return pending;
+    };
     t.mock.method(globalThis, "fetch", (_url: Url, options?: RequestInit) => {
       requests++;
       return respond(options);
@@ -201,6 +218,7 @@ test(
 
     assert.equal((await generate(0)).mediaType, "image/png");
     assert.equal(requests, 2);
+    assert.deepEqual(delays, [2_000]);
 
     requests = 0;
     respond = async () => failure(503, "The image backend is unavailable.");
@@ -211,6 +229,7 @@ test(
     respond = async () => failure(400, "The prompt was rejected.");
     await assert.rejects(generate(0), { status: 400 });
     assert.equal(requests, 1);
+    assert.deepEqual(delays, [2_000, 2_000]);
   },
 );
 
@@ -225,10 +244,7 @@ test(
       t.mock.timers.reset();
       syncBuiltinESMExports();
     });
-    const settle = async () => {
-      for (let turn = 0; turn < 40; turn++)
-        await new Promise((resolve) => setImmediate(resolve));
-    };
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
     let limited = true;
     let requests = 0;
     t.mock.method(globalThis, "fetch", async () => {

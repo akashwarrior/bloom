@@ -10,69 +10,33 @@ const assetId = "6f0c8d2e-8a1b-4c3d-8e9f-0a1b2c3d4e5f";
 const url = `/api/assets/${assetId}`;
 const localPath = "/bloom-generated-assets/hero-orbit.png";
 
-test("model result exposes the local path and asset ID without the chat preview URL", () => {
-  const result = buildModelAssetResult({
-    status: "success",
-    name: "hero-orbit",
-    url,
-    localPath,
-  });
-  assert.deepEqual(result, {
-    status: "success",
-    name: "hero-orbit",
-    assetId,
-    localPath,
-  });
-});
-
-test("model result keeps per-asset errors", () => {
-  const error = {
-    code: "ASSET_GENERATION_FAILED",
-    message: "The provider rejected the request",
-    recovery: "Use a different subject.",
-  };
-  assert.deepEqual(
-    buildModelAssetResult({
-      status: "error",
-      name: "work-chair",
-      error,
-    }),
-    {
-      status: "error",
-      name: "work-chair",
-      error,
+test("mixed batches expose installed paths and errors to the model", () => {
+  const failed = {
+    status: "error" as const,
+    name: "work-chair",
+    error: {
+      code: "ASSET_GENERATION_FAILED",
+      message: "Failed",
+      recovery: "Retry",
     },
-  );
+  };
+  const output = generateAssetOutputSchema.parse({
+    assets: [{ status: "success", name: "hero-orbit", url, localPath }, failed],
+  });
+  assert.ok("assets" in output);
+  assert.deepEqual(output.assets.map(buildModelAssetResult), [
+    { status: "success", name: "hero-orbit", assetId, localPath },
+    failed,
+  ]);
 });
 
-test("output schema accepts per-asset results and batch rejection", () => {
-  const output = generateAssetOutputSchema.parse({
-    assets: [
-      {
-        status: "success",
-        name: "hero-orbit",
-        url,
-        localPath,
-      },
-      {
-        status: "error",
-        name: "work-chair",
-        error: { code: "ASSET_GENERATION_FAILED", message: "Failed" },
-      },
-    ],
+test("only successful assets require a project path", () => {
+  generateAssetOutputSchema.parse({
+    error: { code: "ASSET_BATCH_REJECTED", message: "Duplicate name" },
   });
-
-  if (!("assets" in output)) {
-    throw new Error("Expected an asset batch");
-  }
-  assert.equal(output.assets.length, 2);
-
-  assert.doesNotThrow(() =>
-    generateAssetOutputSchema.parse({
-      error: { code: "ASSET_BATCH_REJECTED", message: "Duplicate name" },
-    }),
-  );
   assert.throws(() =>
-    generateAssetOutputSchema.parse({ status: "success", assets: [] }),
+    generateAssetOutputSchema.parse({
+      assets: [{ status: "success", name: "hero-orbit", url }],
+    }),
   );
 });

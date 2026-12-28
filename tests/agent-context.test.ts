@@ -238,25 +238,21 @@ test("old tool output and its reasoning are cleared, the newest output and the u
   const outputs = pruned.messages.flatMap((message) =>
     message.role === "tool" ? message.content.map((part) => part.output) : [],
   );
-  assert.equal(outputs.length, 11);
-  assert.notEqual(outputs[0], undefined);
-  assert.notDeepEqual(outputs[0], { type: "text", value: CLEARED_TOOL_OUTPUT });
-  assert.deepEqual(
-    outputs.slice(1, -2),
-    Array(8).fill({ type: "text", value: CLEARED_TOOL_OUTPUT }),
+  const retained = { type: "text", value: "x".repeat(30_000) };
+  assert.deepEqual(outputs, [
+    retained,
+    ...Array(8).fill({ type: "text", value: CLEARED_TOOL_OUTPUT }),
+    retained,
+    retained,
+  ]);
+  const reasoning = pruned.messages.flatMap((message) =>
+    message.role === "assistant"
+      ? message.content.flatMap((part) =>
+          part.type === "reasoning" ? [part.id] : [],
+        )
+      : [],
   );
-  assert.equal(
-    JSON.stringify(outputs.slice(-2)).includes(CLEARED_TOOL_OUTPUT),
-    false,
-  );
-  const oldReasoning = pruned.messages
-    .slice(0, 15)
-    .some(
-      (message) =>
-        message.role === "assistant" &&
-        message.content.some((part) => part.type === "reasoning"),
-    );
-  assert.equal(oldReasoning, false);
+  assert.deepEqual(reasoning, ["rs_8", "rs_9"]);
   // Too little to gain leaves the context, and its cached prefix, untouched.
   assert.equal(
     pruneToolOutputs(messages, { keepTokens: 25_000, minGain: 1_000_000 })
