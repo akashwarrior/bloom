@@ -151,7 +151,7 @@ test("tools run in call order, and their results and reasoning go back on the ne
       description: "Edit",
       inputSchema: z.strictObject({ path: z.string() }),
       execute: async ({ path }) => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => setImmediate(resolve));
         order.push(`edit ${path}`);
         return { saved: path };
       },
@@ -270,7 +270,7 @@ test("tools run in call order, and their results and reasoning go back on the ne
 });
 
 test("invalid input is rejected with the reason, and the model sees it", async (t) => {
-  fakeModel(t, [
+  const requests = fakeModel(t, [
     [
       {
         type: "function_call",
@@ -284,7 +284,7 @@ test("invalid input is rejected with the reason, and the model sees it", async (
   ]);
   const saved: string[][] = [];
   const chunks: UIChunk[] = [];
-  const result = await runLoop({
+  await runLoop({
     purpose: "agent",
     instructions: "",
     messages: [{ role: "user", content: "Save." }],
@@ -304,17 +304,13 @@ test("invalid input is rejected with the reason, and the model sees it", async (
   });
   assert.deepEqual(saved, []);
   const rejected = chunks.find((chunk) => chunk.type === "tool-input-error");
-  assert.ok(
-    rejected &&
-      rejected.type === "tool-input-error" &&
-      rejected.errorText.startsWith("Invalid input for save: files:"),
-  );
-  const results = result.responseMessages[1];
-  assert.ok(results?.role === "tool");
-  assert.match(
-    JSON.stringify(results.content[0]!.output),
-    /Invalid input for save/,
-  );
+  assert.ok(rejected);
+  assert.match(rejected.errorText, /^Invalid input for save: files:/);
+  assert.deepEqual(requests[1].input?.at(-1), {
+    type: "function_call_output",
+    call_id: "call-1",
+    output: rejected.errorText,
+  });
 });
 
 test("a question for the user ends the run until the client answers it", async (t) => {

@@ -19,11 +19,12 @@ const signal = () => new AbortController().signal;
 test("searches all three galleries, removes overlapping featured domains and works through failures", async () => {
   const calls: { query: string; includeDomains: string[] }[] = [];
   const captures: string[] = [];
+  const concurrent: number[] = [];
   const fetchSearch: typeof fetch = async (_url, options) => {
     const body = JSON.parse(String(options?.body));
     calls.push(body);
     await Promise.resolve();
-    assert.equal(calls.length, 3, "the searches should start in parallel");
+    concurrent.push(calls.length);
     const [scope] = body.includeDomains;
     if (scope.includes("siteinspire"))
       return Response.json({
@@ -79,6 +80,12 @@ test("searches all three galleries, removes overlapping featured domains and wor
       openBrowser: (_, run) => run(browser),
     },
   );
+  assert.deepEqual(concurrent, [3, 3, 3]);
+  assert.deepEqual(calls.flatMap((call) => call.includeDomains).sort(), [
+    "httpster.net/website",
+    "www.lapa.ninja/post",
+    "www.siteinspire.com/website",
+  ]);
   assert.ok(
     calls.every(
       ({ query, includeDomains }) =>
@@ -131,8 +138,6 @@ test("repeated queries can use different relevant results", async () => {
   };
   const forward = await search(0.05);
   const reverse = await search(-0.05);
-  assert.equal(forward.length, 3);
-  assert.equal(reverse.length, 3);
   assert.deepEqual(forward.map(({ url }) => url).sort(), [
     "https://a.design/",
     "https://b.design/",
@@ -147,10 +152,7 @@ test("repeated queries can use different relevant results", async () => {
 
 test("the 25 second lookup returns screenshots already captured when a gallery hangs", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  let captured: () => void = () => {};
-  const screenshot = new Promise<void>((resolve) => {
-    captured = resolve;
-  });
+  const screenshot = Promise.withResolvers<void>();
   const fetchSearch: typeof fetch = async (_url, options) => {
     const [scope] = JSON.parse(String(options?.body)).includeDomains;
     if (scope.includes("httpster")) return new Promise(() => {});
@@ -171,12 +173,12 @@ test("the 25 second lookup returns screenshots already captured when a gallery h
           },
         ],
         capture: async (url) => {
-          captured();
+          screenshot.resolve();
           return { url: url.href, bytes: shot };
         },
       }),
   });
-  await screenshot;
+  await screenshot.promise;
   await Promise.resolve();
   t.mock.timers.tick(25_000);
   assert.deepEqual(

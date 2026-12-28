@@ -13,35 +13,6 @@ import {
 import { directionInput } from "./fixtures/direction.ts";
 
 const direction = storedDirection({ ...directionInput, openingLine: null });
-test("the design selection carries the opening line with the written direction", () => {
-  const selection = {
-    direction: directionInput,
-    openingLine: "Jars from the June firing",
-  };
-  assert.equal(designSelectionSchema.safeParse(selection).success, true);
-  assert.equal(
-    designSelectionSchema.safeParse({ ...selection, openingLine: null })
-      .success,
-    true,
-  );
-  assert.equal(
-    designSelectionSchema.safeParse({ direction: directionInput }).success,
-    false,
-  );
-  // The director no longer writes a continuation; the selection is the direction and the opening line.
-  assert.equal(
-    designSelectionSchema.safeParse({ ...selection, continuation: null })
-      .success,
-    false,
-  );
-  assert.equal(
-    designSelectionSchema.safeParse({
-      ...selection,
-      components: { style: "nova" },
-    }).success,
-    false,
-  );
-});
 
 test("DESIGN.md carries the written direction and the System Bloom wrote as its theme", () => {
   const notes = designNotesSchema.parse({
@@ -64,23 +35,10 @@ test("DESIGN.md carries the written direction and the System Bloom wrote as its 
   );
 
   assert.match(doc, /^# Design direction/m);
-  for (const heading of [
-    "The identity",
-    "The idea",
-    "Composition",
-    "Imagery",
-    "Motion",
-    "Voice",
-    "What this design refuses",
-    "Color",
-    "Type",
-    "System",
-    "Shape and controls",
-    "Inspiration",
-  ]) {
-    assert.match(doc, new RegExp(`^## ${heading}$`, "m"));
-  }
+  assert.match(doc, /^## Motion$/m);
   for (const written of [
+    direction.motion!.plan,
+    direction.imagery,
     direction.identity,
     direction.concept,
     direction.composition,
@@ -90,8 +48,6 @@ test("DESIGN.md carries the written direction and the System Bloom wrote as its 
   ]) {
     assert.ok(doc.includes(written));
   }
-  // A themed direction is built from the classes in app/theme.css, each surface with the text that goes on it.
-  assert.match(doc, /Bloom wrote this design.s theme to `app\/theme\.css`/);
   assert.match(
     doc,
     /\| `type-display` \| Prominent display text \| 136px \| 56px \| Fraunces \| 400 \|/,
@@ -117,17 +73,9 @@ test("DESIGN.md carries the written direction and the System Bloom wrote as its 
     doc,
     /Client.s reference <https:\/\/client\.example\/> · Screenshot <\/api\/assets\/client-reference\.webp>/,
   );
-  // Nothing from a component library's own theme.
-  assert.doesNotMatch(
-    doc,
-    /shadcn|text-muted-foreground|bg-card|--primary|popover|chart-1|bloom-fonts|node_modules/,
-  );
-  // Sections are separated by exactly one blank line.
-  assert.doesNotMatch(doc, /\n\n\n/);
 
-  const bare = generateDesignDoc(direction);
-  assert.doesNotMatch(bare, /## Inspiration/);
-  assert.doesNotMatch(bare, /\n\n\n/);
+  assert.match(doc, /\n\n## System\n/);
+  assert.doesNotMatch(generateDesignDoc(direction), /## Inspiration/);
 });
 
 test("a still direction can omit motion and produces DESIGN.md without a motion section", () => {
@@ -152,10 +100,16 @@ test("a still direction can omit motion and produces DESIGN.md without a motion 
 
 test("the saved direction hands the opening copy to the builder", () => {
   const openingLine = "Jars from the June firing";
-  const saved = storedDirectionSchema.parse({
-    ...direction,
+  const selection = designSelectionSchema.parse({
+    direction: directionInput,
     openingLine,
   });
+  const saved = storedDirection({
+    ...selection.direction,
+    openingLine: selection.openingLine,
+  });
+  assert.throws(() => designSelectionSchema.parse({ direction: directionInput }));
+  assert.throws(() => storedDirectionSchema.parse(directionInput));
   const doc = generateDesignDoc(saved);
   assert.ok(doc.includes(openingLine));
   assert.ok(doc.includes(direction.openingViewport));

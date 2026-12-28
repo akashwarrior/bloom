@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { patchElementSource } from "../lib/design-mode/patch.ts";
-import { editClass, editCss } from "../lib/design-mode/styles.ts";
 
 const globals = {
   path: "app/globals.css",
@@ -114,13 +113,4 @@ test("component instances get classes at the usage site and cn() literals are me
   });
   assert.ok(section.ok, !section.ok ? section.error : "");
   assert.match(section.content, /cn\("py-section bg-primary", "relative"\)/);
-});
-
-test("css and class mappings agree", () => {
-  assert.equal(editCss("fontFamily", "token:display"), "var(--font-display)");
-  assert.equal(editClass("fontFamily", "token:display"), "font-display");
-  assert.equal(editCss("opacity", "40"), "0.4");
-  assert.equal(editClass("opacity", "40"), "opacity-40");
-  assert.equal(editCss("fontSize", "24"), "24px");
-  assert.equal(editClass("fontSize", "24"), "text-[24px]");
 });

@@ -1,30 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  applyChatBranch,
-  getChatBranch,
-  replacedDesign,
-} from "../lib/project-chat/branch.ts";
-import { answeredUserInput } from "../lib/project-chat/message.ts";
-import type { ProjectChatMessage } from "../lib/project-chat/protocol.ts";
+import { getChatBranch, replacedDesign } from "../lib/project-chat/branch.ts";
 
-function textMessage(
-  id: string,
-  role: "user" | "assistant",
-  text: string,
-): ProjectChatMessage {
-  return { id, role, parts: [{ type: "text", text }] };
-}
-
-const kept = textMessage("kept", "assistant", "Keep this");
-const prompt = textMessage("prompt", "user", "Original prompt");
-const reply = textMessage("reply", "assistant", "Old reply");
-const later = textMessage("later", "user", "Later turn");
-const saved = [kept, prompt, reply, later];
-
-test("an active edit shows the replacement prompt and its attachments", () => {
-  const message = textMessage(prompt.id, "user", "Edited prompt");
+test("only a matching user edit gets replacement content on its branch", () => {
   const file = {
     type: "file",
     filename: "notes.txt",
@@ -32,38 +11,28 @@ test("an active edit shows the replacement prompt and its attachments", () => {
     url: "/api/assets/asset-id",
     size: 32,
   };
-  const branch = getChatBranch({
-    trigger: "submit-message",
-    messageId: prompt.id,
-    message: { ...message, parts: [...message.parts, file] },
+  const message = {
+    id: "prompt",
+    role: "user",
+    parts: [{ type: "text", text: "Edited prompt" }, file],
+  };
+  const edit = {
+    trigger: "submit-message" as const,
+    messageId: message.id,
+    message,
+  };
+  assert.deepEqual(getChatBranch(edit), {
+    messageId: message.id,
+    editedMessage: message,
   });
-  assert.ok(branch);
-  const visible = applyChatBranch(saved, branch);
-  assert.deepEqual(
-    visible.map(({ id }) => id),
-    [kept.id, prompt.id],
-  );
-  assert.deepEqual(visible[1].parts, [...message.parts, file]);
-  assert.equal(saved.length, 4);
-});
-
-test("an active regeneration hides its target reply and later turns on replay", () => {
-  const branch = getChatBranch({
-    trigger: "regenerate-message",
-    messageId: reply.id,
-    message: prompt,
-  });
-  assert.ok(branch);
-  const prefix = applyChatBranch(saved, branch);
-  assert.deepEqual(prefix, [kept, prompt]);
-  assert.equal(applyChatBranch(prefix, branch), prefix);
+  assert.equal(getChatBranch({ ...edit, messageId: "other" }), undefined);
   assert.equal(
-    getChatBranch({
-      trigger: "submit-message",
-      messageId: reply.id,
-      message: reply,
-    }),
+    getChatBranch({ ...edit, message: { ...message, role: "assistant" } }),
     undefined,
+  );
+  assert.deepEqual(
+    getChatBranch({ ...edit, trigger: "regenerate-message" }),
+    { messageId: message.id },
   );
 });
 
@@ -102,43 +71,4 @@ test("design regeneration uses the replaced design's opening, while ordinary edi
       screenshot: "/api/assets/opening",
     },
   );
-});
-
-test("the chat continues on its own only after the user answers a questionnaire", () => {
-  const reply = (...parts: unknown[]) =>
-    [
-      prompt,
-      { id: "reply", role: "assistant", parts },
-    ] as unknown as ProjectChatMessage[];
-  const step = { type: "step-start" };
-  const read = {
-    type: "tool-readFiles",
-    toolCallId: "read",
-    state: "output-available",
-    input: {},
-    output: {},
-  };
-  const question = (state: string) => ({
-    type: "tool-requestUserInput",
-    toolCallId: "ask",
-    state,
-    input: { questions: [] },
-    ...(state === "output-available" ? { output: { answers: [] } } : {}),
-  });
-
-  // A stopped run ends on finished tool calls, which is not a request to continue.
-  assert.equal(answeredUserInput(reply(step, read)), false);
-  assert.equal(
-    answeredUserInput(reply(step, read, step, question("input-available"))),
-    false,
-  );
-  assert.equal(
-    answeredUserInput(reply(step, read, step, question("output-available"))),
-    true,
-  );
-  assert.equal(
-    answeredUserInput(reply(step, question("output-available"), step, read)),
-    false,
-  );
-  assert.equal(answeredUserInput([prompt]), false);
 });

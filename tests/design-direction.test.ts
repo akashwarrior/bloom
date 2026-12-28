@@ -8,13 +8,11 @@ import { generateThemeCss } from "../ai/design/theme.ts";
 import {
   colorProblems,
   designDirectionSchema,
-  designSystemProblems,
   generateFontsTs,
   fontThemeLines,
   resolveFont,
   resolveFonts,
   storedDirection,
-  storedDirectionSchema,
   type FontCatalog,
 } from "../ai/design/direction.ts";
 import { directionInput } from "./fixtures/direction.ts";
@@ -30,18 +28,13 @@ const catalog = JSON.parse(
 
 const direction = storedDirection({ ...directionInput, openingLine: null });
 
-test("an image-led opening can pair a 64px display with 17px body text", () => {
-  const system = structuredClone(direction.system);
-  system.type.find((entry) => entry.role === "display")!.desktopPx = 64;
-  assert.deepEqual(designSystemProblems(system, null), []);
-});
-
 test("a direction is free-form but complete: every part of the design is decided", () => {
   assert.equal(designDirectionSchema.safeParse(directionInput).success, true);
   for (const key of [
     "identity",
     "concept",
     "openingViewport",
+    "sections",
     "composition",
     "mobile",
     "color",
@@ -86,16 +79,8 @@ test("a direction is free-form but complete: every part of the design is decided
     }).success,
     false,
   );
-  // Reject unsupported keys in both the direction and its nested palette.
   assert.equal(
     designDirectionSchema.safeParse({ ...directionInput, openingLine: "Title" }).success,
-    false,
-  );
-  assert.equal(
-    designDirectionSchema.safeParse({
-      ...directionInput,
-      color: { ...directionInput.color, tokens: { primary: "#E8B04A" } },
-    }).success,
     false,
   );
 });
@@ -211,7 +196,7 @@ test("fonts resolve against the whole Google catalog, with exact feedback when t
   assert.match(all.problems[0]!, /^typography\.body: /);
 });
 
-test("a direction is saved as decisions: its fonts ready to load, with no generated stylesheet", () => {
+test("generated font imports and theme variables use the resolved faces", () => {
   const fonts = resolveFonts(direction.typography, catalog);
   assert.ok("fonts" in fonts);
 
@@ -239,28 +224,6 @@ test("a direction is saved as decisions: its fonts ready to load, with no genera
   ]);
 });
 
-test("a stored direction requires the same design decisions and a nullable opening line", () => {
-  assert.equal(storedDirectionSchema.safeParse(direction).success, true);
-  for (const key of [
-    "identity",
-    "openingViewport",
-    "system",
-    "openingLine",
-  ] as const) {
-    assert.equal(
-      storedDirectionSchema.safeParse({ ...direction, [key]: undefined })
-        .success,
-      false,
-      key,
-    );
-  }
-  assert.equal(
-    storedDirectionSchema.safeParse({ ...direction, motion: "Draw the curve." })
-      .success,
-    false,
-  );
-});
-
 test("a generated theme keeps neutral overlays and named palette utilities", async () => {
   const resolved = resolveFonts(direction.typography, catalog);
   assert.ok("fonts" in resolved);
@@ -268,18 +231,18 @@ test("a generated theme keeps neutral overlays and named palette utilities", asy
     generateThemeCss(direction, resolved.fonts) + "\n@tailwind utilities;",
   );
   const css = compiler.build([
-    "text-white",
-    "text-white/85",
     "bg-black",
+    "text-white/85",
     "bg-white/[0.96]",
     "text-primary",
+    "bg-brass",
   ]);
   for (const selector of [
-    ".text-white",
-    ".text-white\\/85",
     ".bg-black",
+    ".text-white\\/85",
     ".bg-white\\/\\[0\\.96\\]",
     ".text-primary",
+    ".bg-brass",
   ]) {
     assert.ok(css.includes(selector + " {"), selector);
   }

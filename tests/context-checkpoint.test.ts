@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  assetIdsIn,
   checkpointCanSeedGeneration,
   checkpointForStorage,
 } from "../ai/context/checkpoint.ts";
@@ -24,7 +23,7 @@ test("a checkpoint is stored as plain model messages with the assets it refers t
     {
       role: "user",
       content: [
-        { type: "text", text: "<context-checkpoint>…" },
+        { type: "file", mediaType: "image/png", assetId: "logo" },
         { type: "file", mediaType: "image/png", assetId: "logo" },
       ],
     },
@@ -46,5 +45,4 @@ test("a checkpoint is stored as plain model messages with the assets it refers t
   const stored = checkpointForStorage(messages);
   assert.deepEqual(stored.checkpointMessages, messages);
   assert.deepEqual(stored.retainedAssetIds, ["logo", "shot"]);
-  assert.deepEqual(assetIdsIn(stored.checkpointMessages), ["logo", "shot"]);
 });

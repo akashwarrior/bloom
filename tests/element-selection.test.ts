@@ -65,7 +65,7 @@ test("unknown components fall back to a search hint", () => {
     [{ ...base, tag: "div", components: [], classes: "", text: "" }],
     files,
   );
-  assert.match(context, /not resolved/);
+  assert.match(context, /not resolved.*search for the text or classes/);
 });
 
 test("containers with long text resolve by their classes", () => {
